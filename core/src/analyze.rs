@@ -1,6 +1,7 @@
 //! Looks at the whole tape and turns every program into a PRG.
 
-use crate::freeze::{self, Built, Entry};
+use crate::freeze::{self, Built, Entry, Options, Snapshot};
+use c64pack_core::pack::{self, PrgOptions, Start};
 use crate::machine::{Halt, Machine, PAL_HZ};
 use crate::rom;
 use crate::tap::{self, Block, Tap, PAUSE};
@@ -17,7 +18,49 @@ pub enum Status {
     Failed,
 }
 
+/// What a PRG is made of.
+pub enum Source {
+    None,
+    /// finished file; `run`: starts with RUN
+    File { prg: Vec<u8>, run: bool },
+    Memory { snap: Box<Snapshot>, entry: Entry, low: bool },
+}
+
+/// PRG with the wanted packing.
+pub struct Output {
+    pub prg: Vec<u8>,
+    pub packed: bool,
+    pub notes: Vec<String>,
+}
+
+impl Program {
+    pub fn render(&self, o: &Options) -> Result<Output, String> {
+        match &self.source {
+            Source::None => Err("Kein PRG vorhanden / no PRG available".into()),
+            Source::File { prg, run } => {
+                if !o.pack || !run {
+                    let notes = if o.pack { vec!["packstart".into()] } else { vec![] };
+                    return Ok(Output { prg: prg.clone(), packed: false, notes });
+                }
+                let opts = PrgOptions { mode: o.mode, start: Start::Basic, final01: 0x37, effect: o.effect, text: o.text.clone() };
+                freeze::check_options(o)?;
+                let r = match pack::pack_prg(prg, &opts) {
+                    Ok(r) => r,
+                    // not possible for this file: keep the original
+                    Err(e) => return Ok(Output { prg: prg.clone(), packed: false, notes: vec![format!("error:{}", e)] }),
+                };
+                Ok(Output { prg: r.file, packed: true, notes: r.warnings.into_iter().map(|w| format!("error:{}", w)).collect() })
+            }
+            Source::Memory { snap, entry, low } => {
+                let b = freeze::build(snap, *entry, *low, o)?;
+                Ok(Output { prg: b.prg, packed: b.packed, notes: b.notes })
+            }
+        }
+    }
+}
+
 pub struct Program {
+    pub source: Source,
     pub name: String,
     pub status: Status,
     /// "kernal", "turbo", "turbotape"
@@ -116,6 +159,7 @@ fn turbo_file(tap: &Tap, t: turbo::TurboFile) -> Program {
     prg.extend(&t.data);
     let end = t.start as u32 + t.data.len() as u32;
     Program {
+        source: Source::File { prg: prg.clone(), run: t.start == 0x0801 },
         name: tap::petscii(&t.name),
         status: if t.start == 0x0801 { Status::Plain } else { Status::Raw },
         loader: "turbotape",
@@ -170,6 +214,7 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
     let loads = m.loads.clone();
 
     let mut p = Program {
+        source: Source::None,
         name: tap::petscii(&hd.name),
         status: Status::Failed,
         loader: if turbo_used { "turbo" } else { "kernal" },
@@ -289,6 +334,7 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
             p.prg.extend(&blocks[l.data].data);
             p.prg.truncate(2 + (e - s) as usize);
         }
+        p.source = Source::File { prg: p.prg.clone(), run: true };
         p.load = s;
         p.end = e as u32;
         p.areas = vec![(s as u32, e as u32)];
@@ -301,6 +347,7 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
         p.status = Status::Raw;
         p.prg = l.start.to_le_bytes().to_vec();
         p.prg.extend(&blocks[l.data].data);
+        p.source = Source::File { prg: p.prg.clone(), run: false };
         p.load = l.start;
         p.end = l.end as u32;
         p.areas = vec![(l.start as u32, l.end as u32)];
@@ -322,15 +369,18 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
             (m, Entry::Jump, true)
         }
     };
-    match freeze::build(&start, entry, low) {
-        Ok(Built { prg, areas, entry, notes }) => {
+    let snap = Snapshot::new(&start);
+    match freeze::build(&snap, entry, low, &Options::default()) {
+        Ok(Built { prg, areas, entry: at, notes, .. }) => {
             p.status = Status::Built;
             p.load = 0x0801;
             p.end = 0x0801 + prg.len() as u32 - 2;
             p.prg = prg;
             p.areas = areas;
-            p.entry = entry;
-            p.notes.extend(notes);
+            p.entry = at;
+            // building notes come with every render
+            let _ = notes;
+            p.source = Source::Memory { snap: Box::new(snap), entry, low };
         }
         Err(e) => p.notes.push(format!("error:{}", e)),
     }

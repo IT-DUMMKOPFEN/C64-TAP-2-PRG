@@ -11,7 +11,7 @@
     <img src="logo.png" alt="" class="logo">
     <div class="title">
       <h1>C64-TAP-2-PRG</h1>
-      <span class="version">0.1</span>
+      <span class="version">0.2</span>
     </div>
     <div class="spacer"></div>
     <button id="btn-lang" class="ghost" title="Sprache / Language">EN</button>
@@ -42,6 +42,43 @@
         <span><i class="kernal"></i><span data-i18n="seg_kernal">normale Aufnahme (Kernal)</span></span>
         <span><i class="turbo"></i><span data-i18n="seg_turbo">Turbo</span></span>
         <span><i class="prog"></i><span data-i18n="seg_prog">gefundene Programme</span></span>
+      </div>
+    </section>
+
+    <section id="options" class="options hidden">
+      <h2 data-i18n="output">Ausgabe</h2>
+      <div class="opt-row">
+        <label data-i18n="pack">Packen</label>
+        <div class="choice" id="pack">
+          <button data-v="no" data-i18n="no">Nein</button>
+          <button data-v="yes" data-i18n="yes">Ja</button>
+        </div>
+        <span class="hint" id="pack-hint"></span>
+      </div>
+      <div id="pack-opts">
+        <div class="opt-row">
+          <label data-i18n="mode">Packmodus</label>
+          <div class="choice" id="mode">
+            <button data-v="strong" data-i18n="mode_strong">Stark</button>
+            <button data-v="fast" data-i18n="mode_fast">Schnell</button>
+          </div>
+          <span class="hint" id="mode-hint"></span>
+        </div>
+        <div class="opt-row">
+          <label data-i18n="effect">Effekt beim Entpacken</label>
+          <div class="choice" id="effect">
+            <button data-v="none" data-i18n="effect_none">keiner</button>
+            <button data-v="border" data-i18n="effect_border">Rahmen blinkt</button>
+            <button data-v="text" data-i18n="effect_text">Text blinkt</button>
+            <button data-v="both" data-i18n="effect_both">beides</button>
+          </div>
+        </div>
+        <div class="opt-row">
+          <label data-i18n="text">Text unten rechts</label>
+          <input id="text" class="text" maxlength="20" spellcheck="false">
+          <span class="hint" id="text-count">0/20</span>
+          <span class="note" id="text-error"></span>
+        </div>
       </div>
     </section>
 

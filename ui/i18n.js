@@ -23,6 +23,17 @@ const I18N = {
     n_jam: "Der Loader ist bei ${a} abgestürzt. Vielleicht ist das Tape beschädigt oder der Kopierschutz unbekannt.",
     n_tapeend: "Das Tape war zu Ende, bevor alles geladen war.",
     n_color: "Die Bildschirmfarben des Loaders sind nicht enthalten.",
+    output: "Ausgabe", pack: "Packen", yes: "Ja", no: "Nein",
+    pack_no: "Dateien bleiben ungepackt, wenn das möglich ist", pack_yes: "PRG wird kleiner und entpackt sich nach RUN selbst",
+    mode: "Packmodus", mode_strong: "Stark", mode_fast: "Schnell", mode_strong_hint: "kleinste Datei", mode_fast_hint: "etwas größer, entpackt schneller",
+    effect: "Effekt beim Entpacken", effect_none: "keiner", effect_border: "Rahmen blinkt", effect_text: "Text blinkt", effect_both: "beides",
+    text: "Text unten rechts", text_placeholder: "z. B. LOADING...",
+    text_needed: "Für den blinkenden Text bitte einen Text eingeben.", text_bad: "Diese Zeichen gibt es auf dem C64 nicht: {c}",
+    packed: "gepackt", unpacked: "ungepackt", working: "PRG wird erstellt …",
+    n_mustpack: "Wird gepackt, weil das Programm ungepackt nicht in ein PRG passt. Packmodus, Effekt und Text gelten hier auch.",
+    n_packstart: "Bleibt ungepackt, weil die Startadresse unbekannt ist.",
+    n_usestrong: "Mit „Schnell“ passt das Programm nicht, deshalb wurde „Stark“ benutzt.",
+    n_usefast: "Mit „Stark“ passt das Programm nicht, deshalb wurde „Schnell“ benutzt.",
     help_html: `
       <h2>Hilfe</h2>
       <h3>So geht es</h3>
@@ -32,9 +43,12 @@ const I18N = {
       <p>Das PRG wird wie jedes andere Programm geladen und mit <code>RUN</code> gestartet.</p>
       <h3>Was bedeutet …</h3>
       <p><b>Original 1:1</b> – Das Programm lag normal auf dem Tape und wurde Byte für Byte übernommen.</p>
-      <p><b>startfertiges PRG</b> – Das Programm hatte einen Turbo-Loader oder mehrere Teile. Der Original-Loader wurde ausgeführt, danach wurde der Speicher in ein einziges PRG gepackt. Es entpackt sich nach <code>RUN</code> selbst.</p>
+      <p><b>startfertiges PRG</b> – Das Programm hatte einen Turbo-Loader oder mehrere Teile. Der Original-Loader wurde ausgeführt, danach wurde der Speicher als ein einziges PRG gesichert. Es startet mit <code>RUN</code>.</p>
       <p><b>Rohdaten</b> – Ein Datenblock ohne Start. Die Ladeadresse stimmt, den Start (<code>SYS</code>) muss man kennen.</p>
       <p><b>nicht umgewandelt</b> – Der Loader kam nicht bis zum Ende.</p>
+      <h3>Packen</h3>
+      <p><b>Nein</b> – Das PRG bleibt ungepackt. Belegt ein Programm fast den ganzen Speicher, passt es nur gepackt in ein PRG. Dann wird es trotzdem gepackt und die App zeigt das an.</p>
+      <p><b>Ja</b> – Das PRG wird kleiner. Beim Entpacken können der Rahmen, ein eigener Text (max. 20 Zeichen) oder beides blinken. Den Text kann man auch ohne Effekt anzeigen.</p>
       <h3>Grenzen</h3>
       <p>Spiele, die später im Spiel weitere Level vom Tape nachladen, werden nur bis zum Spielstart umgewandelt.</p>
       <p>Manche Kopierschutz-Loader können scheitern. Das fertige PRG am besten kurz im Emulator testen.</p>`,
@@ -42,7 +56,7 @@ const I18N = {
       <div class="about">
         <img src="logo.png" class="about-logo" alt="">
         <h2>C64-TAP-2-PRG</h2>
-        <div class="v">Version 0.1</div>
+        <div class="v">Version 0.2</div>
         <p>Macht aus C64-Tapes (TAP) startfertige PRG-Dateien.</p>
         <p>Done by IT-DUMMKOPFEN · MIT License</p>
         <p><code>github.com/IT-DUMMKOPFEN/C64-TAP-2-PRG</code></p>
@@ -71,6 +85,17 @@ const I18N = {
     n_jam: "The loader crashed at ${a}. The tape may be damaged or the copy protection is unknown.",
     n_tapeend: "The tape ended before everything was loaded.",
     n_color: "The screen colours of the loader are not included.",
+    output: "Output", pack: "Pack", yes: "Yes", no: "No",
+    pack_no: "files stay unpacked if possible", pack_yes: "smaller PRG that unpacks itself after RUN",
+    mode: "Packing mode", mode_strong: "Strong", mode_fast: "Fast", mode_strong_hint: "smallest file", mode_fast_hint: "a bit larger, unpacks faster",
+    effect: "Effect while unpacking", effect_none: "none", effect_border: "flashing border", effect_text: "flashing text", effect_both: "both",
+    text: "Text bottom right", text_placeholder: "e.g. LOADING...",
+    text_needed: "Please enter a text for the flashing text.", text_bad: "These characters do not exist on the C64: {c}",
+    packed: "packed", unpacked: "unpacked", working: "Building the PRG …",
+    n_mustpack: "Packed because the program does not fit into one PRG otherwise. Packing mode, effect and text are used here, too.",
+    n_packstart: "Stays unpacked because the start address is unknown.",
+    n_usestrong: "The program does not fit with \"Fast\", so \"Strong\" was used.",
+    n_usefast: "The program does not fit with \"Strong\", so \"Fast\" was used.",
     help_html: `
       <h2>Help</h2>
       <h3>How to use it</h3>
@@ -80,9 +105,12 @@ const I18N = {
       <p>Load the PRG like any other program and start it with <code>RUN</code>.</p>
       <h3>What does it mean …</h3>
       <p><b>original 1:1</b> – The program was a normal recording and was copied byte by byte.</p>
-      <p><b>ready-to-run PRG</b> – The program used a turbo loader or several parts. The original loader was executed, then the memory was packed into one single PRG. It unpacks itself after <code>RUN</code>.</p>
+      <p><b>ready-to-run PRG</b> – The program used a turbo loader or several parts. The original loader was executed, then the memory was saved as one single PRG. It starts with <code>RUN</code>.</p>
       <p><b>raw data</b> – A data block without a start. The load address is right, but you need to know the start (<code>SYS</code>).</p>
       <p><b>not converted</b> – The loader did not reach its end.</p>
+      <h3>Packing</h3>
+      <p><b>No</b> – The PRG stays unpacked. A program that uses nearly the whole memory only fits into one PRG when it is packed. Then it is packed anyway and the app tells you.</p>
+      <p><b>Yes</b> – The PRG gets smaller. While unpacking, the border, your own text (max. 20 characters) or both can flash. The text can also be shown without an effect.</p>
       <h3>Limits</h3>
       <p>Games that load more levels from tape later are only converted up to the start of the game.</p>
       <p>Some copy protection loaders may fail. It is best to test the finished PRG in an emulator.</p>`,
@@ -90,7 +118,7 @@ const I18N = {
       <div class="about">
         <img src="logo.png" class="about-logo" alt="">
         <h2>C64-TAP-2-PRG</h2>
-        <div class="v">Version 0.1</div>
+        <div class="v">Version 0.2</div>
         <p>Turns C64 tapes (TAP) into ready-to-run PRG files.</p>
         <p>Done by IT-DUMMKOPFEN · MIT License</p>
         <p><code>github.com/IT-DUMMKOPFEN/C64-TAP-2-PRG</code></p>

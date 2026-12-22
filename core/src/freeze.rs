@@ -1,10 +1,187 @@
 //! Builds one self-starting PRG from the memory of the finished C64.
 
 use crate::cpu::I;
-use crate::machine::{Machine, W_CPU, W_LOAD};
+use crate::cpu::Regs;
+use crate::machine::{Cia, Machine, W_CPU, W_LOAD};
 use crate::tap::Tap;
 use c64pack_core::decrunch::{self, Lang};
+use c64pack_core::pack::{screen_codes, Effect};
 use c64pack_core::{asm, Mode};
+
+/// How the finished PRG should look.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// false: store the program unpacked if it fits
+    pub pack: bool,
+    pub mode: Mode,
+    pub effect: Effect,
+    /// shown at the bottom right while unpacking (max. 20 characters)
+    pub text: String,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { pack: true, mode: Mode::Strong, effect: Effect::None, text: String::new() }
+    }
+}
+
+/// Text and effect fit together and the C64 has all characters.
+pub fn check_options(o: &Options) -> Result<(), String> {
+    Fx::new(o, Pack::Crunch(o.mode)).map(|_| ())
+}
+
+/// Everything of the C64 that is needed to build a PRG later.
+pub struct Snapshot {
+    r: Regs,
+    ram: Vec<u8>,
+    wrote: Vec<u8>,
+    ran: Vec<bool>,
+    color: Vec<u8>,
+    color_wrote: bool,
+    vic: [u8; 64],
+    vic_wrote: [bool; 64],
+    sid: [Option<u8>; 25],
+    cia1: Cia,
+    cia2: Cia,
+    cia_wrote: [bool; 2],
+}
+
+impl Snapshot {
+    pub fn new(m: &Machine) -> Snapshot {
+        Snapshot {
+            r: m.r,
+            ram: m.ram.clone(),
+            wrote: m.wrote.clone(),
+            ran: m.ran.clone(),
+            color: m.color.clone(),
+            color_wrote: m.color_wrote,
+            vic: m.vic,
+            vic_wrote: m.vic_wrote,
+            sid: m.sid,
+            cia1: m.cia1.clone(),
+            cia2: m.cia2.clone(),
+            cia_wrote: m.cia_wrote,
+        }
+    }
+    fn peek16(&self, a: u16) -> u16 {
+        self.ram[a as usize] as u16 | (self.ram[a as usize + 1] as u16) << 8
+    }
+}
+
+/// Storage of the memory areas inside the PRG.
+#[derive(Clone, Copy, PartialEq)]
+enum Pack {
+    /// 2 bytes length + data
+    Store,
+    Crunch(Mode),
+}
+
+impl Pack {
+    fn compress(self, d: &[u8]) -> Vec<u8> {
+        match self {
+            Pack::Store => [&(d.len() as u16).to_le_bytes()[..], d].concat(),
+            Pack::Crunch(m) => m.compress(d),
+        }
+    }
+    fn decompress(self, c: &[u8]) -> Result<(Vec<u8>, i64), String> {
+        match self {
+            Pack::Store => Ok((c[2..].to_vec(), 0)),
+            Pack::Crunch(m) => m.decompress(c),
+        }
+    }
+    fn routine(self, fx: &str) -> String {
+        match self {
+            Pack::Store => {
+                // the copy routine at the end of the decruncher is all we need
+                let r = decrunch::routine(Mode::Fast, Lang::En, "");
+                let copy = &r[r.find("dc_copy\n        ldy").unwrap()..];
+                format!("dc_decrunch\n        ldy #0\n        lda (dc_src),y\n        sta dc_len\n        iny\n        lda (dc_src),y\n        sta dc_len+1\n        clc\n        lda dc_src\n        adc #2\n        sta dc_from\n        lda dc_src+1\n        adc #0\n        sta dc_from+1\n{}", copy)
+            }
+            Pack::Crunch(m) => decrunch::routine(m, Lang::En, fx),
+        }
+    }
+}
+
+/// Effects while unpacking. All memory is RAM then ($01 = $34); INC $01
+/// makes the I/O chips visible for a moment, so effects never touch the
+/// program, even if it uses $D000-$DFFF.
+struct Fx {
+    border: bool,
+    blink: bool,
+    text: Vec<u8>,
+}
+
+impl Fx {
+    fn new(o: &Options, pack: Pack) -> Result<Fx, String> {
+        let text = screen_codes(o.text.trim_end())?;
+        let border = matches!(o.effect, Effect::Border | Effect::Both);
+        let blink = matches!(o.effect, Effect::Text | Effect::Both);
+        if blink && text.is_empty() {
+            return Err("Für den blinkenden Text bitte einen Text eingeben / please enter a text for the flashing text".into());
+        }
+        if pack == Pack::Store {
+            return Ok(Fx { border: false, blink: false, text: vec![] });
+        }
+        Ok(Fx { border, blink, text })
+    }
+    fn addr(&self) -> u32 {
+        0x07e8 - self.text.len() as u32
+    }
+    fn begin(&self) -> String {
+        // Code and data may pass through the screen memory: give all
+        // characters the background colour, only the text is visible.
+        let mut s = String::from("        inc $01\n        lda $d021\n        ldx #0\nfx_h\n");
+        for k in 0..4 {
+            s += &format!("        sta ${:04X},x\n", 0xd800 + k * 0x100);
+        }
+        s += "        inx\n        bne fx_h\n";
+        if self.border {
+            s += "        lda $d020\n        sta fx_col\n";
+        }
+        if !self.text.is_empty() {
+            s += &format!(
+                "        ldx #{}\nfx_t\n        lda fx_text,x\n        sta ${:04X},x\n        lda $0286\n        sta ${:04X},x\n        dex\n        bpl fx_t\n",
+                self.text.len() - 1,
+                self.addr(),
+                self.addr() + 0xd400
+            );
+        }
+        s + "        dec $01\n"
+    }
+    fn token(&self) -> String {
+        let mut s = String::new();
+        if self.border {
+            s += "        inc $01\n        inc $d020\n        dec $01\n";
+        }
+        if self.blink {
+            s += &format!(
+                "        inc fx_cnt\n        lda fx_cnt\n        and #$7f\n        bne fx_nb\n        ldx #{}\nfx_bl\n        lda ${:04X},x\n        eor #$80\n        sta ${:04X},x\n        dex\n        bpl fx_bl\nfx_nb\n",
+                self.text.len() - 1,
+                self.addr(),
+                self.addr()
+            );
+        }
+        s
+    }
+    fn end(&self) -> &'static str {
+        if self.border {
+            "        lda fx_col\n        sta $d020\n"
+        } else {
+            ""
+        }
+    }
+    fn data(&self) -> String {
+        if !self.border && self.text.is_empty() {
+            return String::new();
+        }
+        let mut s = String::from("fx_col\n        !byte 0\nfx_cnt\n        !byte 0\n");
+        if !self.text.is_empty() {
+            let b: Vec<String> = self.text.iter().map(|c| format!("${:02X}", c)).collect();
+            s += &format!("fx_text\n        !byte {}\n", b.join(","));
+        }
+        s
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Entry {
@@ -18,6 +195,7 @@ pub struct Built {
     pub prg: Vec<u8>,
     pub areas: Vec<(u32, u32)>,
     pub entry: Option<u16>,
+    pub packed: bool,
     pub notes: Vec<String>,
 }
 
@@ -27,13 +205,13 @@ const TOP: u32 = 0x10000;
 
 /// Written memory from `from` on as merged ranges.
 pub fn areas(m: &Machine, from: u32) -> Vec<(u32, u32)> {
-    merge(m, from, 64)
+    merge(&m.wrote, from, 64)
 }
 
-fn merge(m: &Machine, from: u32, gap: u32) -> Vec<(u32, u32)> {
+fn merge(wrote: &[u8], from: u32, gap: u32) -> Vec<(u32, u32)> {
     let mut v: Vec<(u32, u32)> = Vec::new();
     for a in from..TOP {
-        if m.wrote[a as usize] != 0 {
+        if wrote[a as usize] != 0 {
             match v.last_mut() {
                 Some(l) if a - l.1 <= gap => l.1 = a + 1,
                 _ => v.push((a, a + 1)),
@@ -66,7 +244,7 @@ impl Runs {
     }
 }
 
-fn low_memory(m: &Machine, entry: Entry, low: bool, wipe: (usize, usize), r: &mut Runs) {
+fn low_memory(m: &Snapshot, entry: Entry, low: bool, wipe: (usize, usize), r: &mut Runs) {
     // stack above the stack pointer
     if entry == Entry::Jump {
         // some programs keep marks below the stack pointer (copy protection)
@@ -119,7 +297,7 @@ fn low_memory(m: &Machine, entry: Entry, low: bool, wipe: (usize, usize), r: &mu
     }
 }
 
-fn chips(m: &Machine, r: &mut Runs) {
+fn chips(m: &Snapshot, r: &mut Runs) {
     for a in 0..0x2f {
         if m.vic_wrote[a] && a != 0x19 {
             let mut v = m.vic[a];
@@ -153,11 +331,12 @@ fn chips(m: &Machine, r: &mut Runs) {
     }
 }
 
-fn hole_source(m: &Machine, at: u32, entry: Entry, mode: Mode, mv: (u32, u32, u32), segs: &[(u32, u32)], table: &[u8], color: &[u8], wipe: Option<usize>) -> String {
+fn hole_source(m: &Snapshot, at: u32, entry: Entry, mode: Pack, fx: &Fx, mv: (u32, u32, u32), segs: &[(u32, u32)], table: &[u8], color: &[u8], wipe: Option<usize>) -> String {
     let (from, to, len) = mv;
     let mut s = format!("DC_ZP = ${:02X}\n", ZP);
     s += &decrunch::zp_defs();
     s += &format!("        * = ${:04X}\n", at);
+    s += &fx.begin();
     // move packed data to the end of the memory, last byte first
     let (h, l) = (len >> 8, len & 255);
     s += &format!(
@@ -171,7 +350,11 @@ fn hole_source(m: &Machine, at: u32, entry: Entry, mode: Mode, mv: (u32, u32, u3
     s += &format!("        ldx #0\nsg_l\n        lda sg_tab,x\n        cmp #0\n        beq sg_e\n        sta dc_dst+1\n        inx\n        lda sg_tab,x\n        sta dc_dst\n        inx\n        lda sg_tab,x\n        sta dc_src\n        inx\n        lda sg_tab,x\n        sta dc_src+1\n        inx\n        stx sg_x+1\n        jsr dc_decrunch\nsg_x\n        ldx #0\n        jmp sg_l\nsg_e\n");
     let sp = if entry == Entry::Basic { 0xf6 } else { m.r.sp };
     s += &format!("        ldx #${:02X}\n        txs\n        lda #$35\n        sta $01\n", sp);
-    if !color.is_empty() {
+    s += fx.end();
+    if color.is_empty() {
+        // normal colours after power-on
+        s += "        lda #$0e\n        ldx #0\nfx_c\n        sta $d800,x\n        sta $d900,x\n        sta $da00,x\n        sta $db00,x\n        inx\n        bne fx_c\n";
+    } else {
         s += "        lda #<cr_tab\n        sta dc_src\n        lda #>cr_tab\n        sta dc_src+1\n        lda #$00\n        sta dc_dst\n        lda #$d8\n        sta dc_dst+1\n        jsr dc_decrunch\n";
     }
     s += "rs_run\n        jsr rs_get\n        beq rs_e\n        tax\n        jsr rs_get\n        sta rs_st+1\n        jsr rs_get\n        sta rs_st+2\nrs_cp\n        jsr rs_get\nrs_st\n        sta $ffff\n        inc rs_st+1\n        bne rs_n\n        inc rs_st+2\nrs_n\n        dex\n        bne rs_cp\n        beq rs_run\nrs_e\n        lda $dc0d\n        lda $dd0d\n";
@@ -185,7 +368,8 @@ fn hole_source(m: &Machine, at: u32, entry: Entry, mode: Mode, mv: (u32, u32, u3
         },
     }
     s += "rs_get\n        lda rs_tab\n        inc rs_get+1\n        bne rs_g\n        inc rs_get+2\nrs_g\n        cmp #0\n        rts\n";
-    s += &decrunch::routine(mode, Lang::En, "");
+    s += &mode.routine(&fx.token());
+    s += &fx.data();
     s += "sg_tab\n";
     for (d, src) in segs {
         s += &format!("        !byte ${:02X},${:02X},${:02X},${:02X}\n", d >> 8, d & 255, src & 255, src >> 8);
@@ -202,23 +386,40 @@ fn hole_source(m: &Machine, at: u32, entry: Entry, mode: Mode, mv: (u32, u32, u3
 }
 
 /// `low`: the program still needs what the loader left in $0200-$03FF.
-pub fn build(m: &Machine, entry: Entry, low: bool) -> Result<Built, String> {
+pub fn build(m: &Snapshot, entry: Entry, low: bool, o: &Options) -> Result<Built, String> {
     let mut last = String::new();
+    let other = if o.mode == Mode::Strong { Mode::Fast } else { Mode::Strong };
+    let mut tries = Vec::new();
+    if !o.pack {
+        tries.push((Pack::Store, false));
+    }
     // First choice: also clear the memory that the PRG file itself occupied.
-    // Strong first: a smaller file also leaves more free memory.
-    for (mode, clean) in [(Mode::Strong, true), (Mode::Strong, false), (Mode::Fast, false)] {
+    for mode in [o.mode, other] {
+        tries.extend([(Pack::Crunch(mode), true), (Pack::Crunch(mode), false)]);
+    }
+    for (pack, clean) in tries {
         let clean = clean && entry == Entry::Jump;
+        let fx = Fx::new(o, pack)?;
         let mut full = None;
-        let mut r = build_mode(m, entry, mode, low, clean, None, &mut full);
+        let mut r = build_mode(m, entry, pack, &fx, low, clean, None, &mut full);
         if let (Err(_), Some(w)) = (&r, full) {
             // no free memory: borrow an area filled with one value and
             // clean it afterwards
-            r = build_mode(m, entry, mode, low, clean, Some(w), &mut None);
+            r = build_mode(m, entry, pack, &fx, low, clean, Some(w), &mut None);
         }
         match r {
-            Ok(b) => return Ok(b),
+            Ok(mut b) => {
+                b.packed = pack != Pack::Store;
+                if !o.pack && b.packed {
+                    b.notes.push("mustpack".into());
+                } else if pack == Pack::Crunch(other) {
+                    b.notes.push(if other == Mode::Strong { "usestrong" } else { "usefast" }.into());
+                }
+                return Ok(b);
+            }
             Err(e) => {
-                if last.is_empty() {
+                // the reason of the last (smallest) try is the useful one
+                if pack != Pack::Store && last.is_empty() {
                     last = e
                 }
             }
@@ -228,7 +429,7 @@ pub fn build(m: &Machine, entry: Entry, low: bool) -> Result<Built, String> {
 }
 
 /// Routine in the dead part of the stack page: cleans the borrowed area.
-fn wipe_source(m: &Machine, at: usize, hole: u32, pages: u32, v: u8) -> String {
+fn wipe_source(m: &Snapshot, at: usize, hole: u32, pages: u32, v: u8) -> String {
     let mut s = format!("* = ${:04X}\n        ldx #0\n        lda #${:02X}\nw_l\n", at, v);
     for k in 0..pages {
         s += &format!("        sta ${:04X},x\n", hole + k * 256);
@@ -236,7 +437,7 @@ fn wipe_source(m: &Machine, at: usize, hole: u32, pages: u32, v: u8) -> String {
     s + "        inx\n        bne w_l\n" + &go_source(m)
 }
 
-fn go_source(m: &Machine) -> String {
+fn go_source(m: &Snapshot) -> String {
     format!(
         "        lda #${:02X}\n        sta $01\n        lda #${:02X}\n        pha\n        lda #${:02X}\n        ldx #${:02X}\n        ldy #${:02X}\n        plp\nfr_go\n        jmp ${:04X}\n",
         m.ram[1] | 0x20,
@@ -250,13 +451,13 @@ fn go_source(m: &Machine) -> String {
 
 /// `wipe`: (address, pages) of a borrowed area. `full` is set when the build
 /// fails only because there is no free memory.
-fn build_mode(m: &Machine, entry: Entry, mode: Mode, low: bool, clean: bool, wipe: Option<(u32, u32)>, full: &mut Option<(u32, u32)>) -> Result<Built, String> {
+fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, low: bool, clean: bool, wipe: Option<(u32, u32)>, full: &mut Option<(u32, u32)>) -> Result<Built, String> {
     let from = if low { 0x0200 } else { 0x0400 };
     let mut gap = 64;
-    let mut segs = merge(m, from, gap);
+    let mut segs = merge(&m.wrote, from, gap);
     while segs.len() > 12 {
         gap *= 2;
-        segs = merge(m, from, gap);
+        segs = merge(&m.wrote, from, gap);
     }
     if segs.is_empty() {
         return Err("Es wurden keine Daten geladen / no data was loaded".into());
@@ -281,6 +482,14 @@ fn build_mode(m: &Machine, entry: Entry, mode: Mode, low: bool, clean: bool, wip
             .collect();
     }
     let mut runs = Runs(Vec::new());
+    // the text stays visible until the end, then the program gets its bytes
+    if !fx.text.is_empty() {
+        let (ta, te) = (fx.addr(), 0x07e8);
+        segs = segs.iter().flat_map(|&(a, b)| [(a, b.min(ta)), (a.max(te), b)]).filter(|(a, b)| a < b).collect();
+        for a in ta..te {
+            runs.add(a as u16, m.ram[a as usize]);
+        }
+    }
     // tiny ranges go into the table
     segs.retain(|&(a, b)| {
         if b - a <= 24 && !(0xd000..0xe000).contains(&a) {
@@ -357,7 +566,7 @@ fn build_mode(m: &Machine, entry: Entry, mode: Mode, low: bool, clean: bool, wip
     // colour RAM as the loader left it
     let mut color = if m.color_wrote { mode.compress(&m.color[..1000]) } else { vec![] };
     let mut notes = Vec::new();
-    if color.len() > 800 {
+    if color.len() > if mode == Pack::Store { 1002 } else { 800 } {
         color.clear();
         notes.push("color".to_string());
     }
@@ -365,7 +574,7 @@ fn build_mode(m: &Machine, entry: Entry, mode: Mode, low: bool, clean: bool, wip
     let p = TOP - plen;
 
     let assemble = |at: u32, from: u32| -> Result<(Vec<u8>, u16), String> {
-        let a = asm::assemble(&hole_source(m, at, entry, mode, (from, p, plen), &starts, &table, &color, wipe.map(|_| wipe_at)), &|_| None)?;
+        let a = asm::assemble(&hole_source(m, at, entry, mode, fx, (from, p, plen), &starts, &table, &color, wipe.map(|_| wipe_at)), &|_| None)?;
         let go = a.sym("fr_go")?;
         Ok((a.single()?.1, go))
     };
@@ -422,13 +631,13 @@ fn build_mode(m: &Machine, entry: Entry, mode: Mode, low: bool, clean: bool, wip
     prg.extend(&code);
     prg.extend(&packed);
 
-    let check_color = !color.is_empty();
+    let check_color = !color.is_empty() || !m.color_wrote;
     verify(m, &prg, wipe_go.unwrap_or(go), &shown, entry, check_color)?;
-    Ok(Built { prg, areas: shown, entry: if entry == Entry::Jump { Some(m.r.pc) } else { None }, notes })
+    Ok(Built { prg, areas: shown, entry: if entry == Entry::Jump { Some(m.r.pc) } else { None }, packed: true, notes })
 }
 
 /// Area filled with one single value, large enough for the unpacker.
-fn same_value(m: &Machine, runs: &Runs, from: u32, to: u32, pages: u32) -> Option<(u32, u32)> {
+fn same_value(m: &Snapshot, runs: &Runs, from: u32, to: u32, pages: u32) -> Option<(u32, u32)> {
     let need = pages * 256;
     let touched = |a: u32| runs.0.iter().any(|(x, d)| (*x as u32) < a + need && *x as u32 + d.len() as u32 > a);
     let mut run = 0;
@@ -445,7 +654,7 @@ fn same_value(m: &Machine, runs: &Runs, from: u32, to: u32, pages: u32) -> Optio
 }
 
 /// Start the new PRG in the emulator and compare memory and registers.
-fn verify(m: &Machine, prg: &[u8], go: u16, segs: &[(u32, u32)], entry: Entry, color: bool) -> Result<(), String> {
+fn verify(m: &Snapshot, prg: &[u8], go: u16, segs: &[(u32, u32)], entry: Entry, color: bool) -> Result<(), String> {
     let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
     let mut t = Machine::new(&tap, &[], 0);
     t.ram[0x0801..0x0801 + prg.len() - 2].copy_from_slice(&prg[2..]);
@@ -456,7 +665,9 @@ fn verify(m: &Machine, prg: &[u8], go: u16, segs: &[(u32, u32)], entry: Entry, c
     let same = |a: u32, b: u32| t.ram[a as usize..b as usize] == m.ram[a as usize..b as usize];
     let regs = entry == Entry::Basic || (t.r.a, t.r.x, t.r.y, t.r.sp, t.r.p & I) == (m.r.a, m.r.x, m.r.y, m.r.sp, m.r.p & I);
     let colors = !color || t.color[..1000] == m.color[..1000];
-    if t.r.pc != go || !regs || !colors || !segs.iter().all(|s| same(s.0, s.1)) {
+    // effects must not leave traces
+    let vic = (0x20..0x25).all(|r| (t.vic[r] ^ m.vic[r]) & 15 == 0);
+    if t.r.pc != go || !regs || !vic || !colors || !segs.iter().all(|s| same(s.0, s.1)) {
         return Err("Prüfung des fertigen PRG fehlgeschlagen / verification of the finished PRG failed".into());
     }
     Ok(())

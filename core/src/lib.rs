@@ -14,4 +14,6 @@ pub mod rom;
 pub mod tap;
 pub mod turbo;
 
-pub use analyze::{analyze, Program, Status, TapeInfo};
+pub use analyze::{analyze, Output, Program, Status, TapeInfo};
+pub use c64pack_core::{pack::Effect, Mode};
+pub use freeze::Options;

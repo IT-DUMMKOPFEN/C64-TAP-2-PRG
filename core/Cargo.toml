@@ -1,6 +1,6 @@
 [package]
 name = "tap2prg-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Core of C64-TAP-2-PRG: TAP parser, tape decoder, small C64 that runs the original loader, PRG builder"

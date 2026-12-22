@@ -306,3 +306,77 @@ fn damaged_tapes_do_not_crash() {
         let _ = analyze(&t, &mut |_| {});
     }
 }
+
+fn run_prg(prg: &[u8], stop: u16) -> Vec<u8> {
+    let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+    let mut m = Machine::new(&t, &[], 0);
+    m.ram[0x0801..0x0801 + prg.len() - 2].copy_from_slice(&prg[2..]);
+    m.r.pc = 0x080d;
+    while m.r.pc != stop && m.halt.is_none() && m.cyc < 80_000_000 {
+        m.step();
+    }
+    assert_eq!(m.r.pc, stop);
+    assert_eq!(m.vic[0x20] & 15, 14, "border colour restored");
+    m.ram.clone()
+}
+
+/// A file at $0801 that starts with RUN: all packing choices.
+#[test]
+fn packing_is_optional() {
+    use tap2prg_core::{Effect, Mode, Options};
+    let d = sys_program(3000);
+    let mut w = Writer::default();
+    w.file(1, 0x0801, "MY GAME", &d, None);
+    let r = analyze(&w.tap(), &mut |_| {}).unwrap();
+    let p = &r.programs[0];
+    let mut o = Options { pack: false, ..Default::default() };
+    let x = p.render(&o).unwrap();
+    assert!(!x.packed);
+    assert_eq!(x.prg[2..], d[..]);
+    o.pack = true;
+    for mode in [Mode::Strong, Mode::Fast] {
+        for effect in [Effect::None, Effect::Border, Effect::Text, Effect::Both] {
+            o.mode = mode;
+            o.effect = effect;
+            o.text = "LOADING...".into();
+            let x = p.render(&o).unwrap();
+            assert!(x.packed);
+        }
+    }
+    o.text.clear();
+    assert!(p.render(&o).is_err(), "flashing text needs a text");
+}
+
+/// Two blocks loaded by a BASIC loader; the second one uses the screen.
+#[test]
+fn effects_do_not_damage_the_program() {
+    use tap2prg_core::{Effect, Mode, Options};
+    let boot = {
+        let mut b = asm::assemble("* = $02a7\n        lda #$01\n        tax\n        tay\n        jsr $ffba\n        lda #$00\n        jsr $ffbd\n        lda #$00\n        jsr $ffd5\n        lda #$01\n        tax\n        tay\n        jsr $ffba\n        lda #$00\n        jsr $ffd5\n        jmp $4000\n", &|_| None).unwrap().single().unwrap().1;
+        b.resize(0x0304 - 0x02a7, 0xea);
+        let n = b.len();
+        b[n - 2..].copy_from_slice(&[0xa7, 0x02]);
+        b
+    };
+    let screen = noise(0x0400, 21);
+    let mut game = noise(0x2000, 5);
+    game[..6].copy_from_slice(&[0xee, 0x20, 0xd0, 0x4c, 0x00, 0x40]);
+    let mut w = Writer::default();
+    w.file(3, 0x02a7, "BOOT", &boot, None);
+    w.file(3, 0x0400, "", &screen, None);
+    w.file(3, 0x4000, "", &game, None);
+    let r = analyze(&w.tap(), &mut |_| {}).unwrap();
+    assert_eq!(r.programs.len(), 1);
+    let p = &r.programs[0];
+    assert_eq!(p.entry, Some(0x4000));
+    let all = [Effect::None, Effect::Border, Effect::Text, Effect::Both];
+    for (pack, mode) in [(false, Mode::Strong), (true, Mode::Strong), (true, Mode::Fast)] {
+        for effect in all {
+            let x = p.render(&Options { pack, mode, effect, text: "IT-DUMMKOPFEN 2026!!".into() }).unwrap();
+            assert_eq!(x.packed, pack, "{:?}", x.notes);
+            let ram = run_prg(&x.prg, 0x4000);
+            assert_eq!(ram[0x0400..0x0800], screen[..]);
+            assert_eq!(ram[0x4000..0x6000], game[..]);
+        }
+    }
+}

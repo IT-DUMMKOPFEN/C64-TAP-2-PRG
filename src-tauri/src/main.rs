@@ -1,15 +1,33 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use tap2prg_core::{analyze, Status};
+use std::sync::{Arc, Mutex};
+use tap2prg_core::{analyze, Effect, Mode, Options, Program, Status};
 use tauri::{Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Default)]
 struct AppState {
+    programs: Mutex<Arc<Vec<Program>>>,
     prgs: Mutex<Vec<Vec<u8>>>,
+}
+
+/// Packer settings from the window.
+#[derive(Deserialize)]
+struct PackArgs {
+    pack: bool,
+    mode: String,
+    effect: String,
+    text: String,
+}
+
+/// Finished PRG of one program with these settings.
+#[derive(Serialize, Default)]
+struct RenderOut {
+    size: usize,
+    packed: bool,
+    notes: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -105,15 +123,14 @@ async fn open_tap(app: tauri::AppHandle, state: State<'_, AppState>, path: Strin
     let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let distinct = info.programs.iter().filter(|p| p.copy_of.is_none()).count();
     let mut used = Vec::new();
-    let mut prgs = Vec::new();
     let programs = info
         .programs
-        .into_iter()
+        .iter()
         .map(|p| {
             let file = if p.copy_of.is_some() { String::new() } else { suggest(&p.name, &stem, distinct == 1, &mut used) };
             let out = ProgramOut {
                 file,
-                name: p.name,
+                name: p.name.clone(),
                 status: match p.status {
                     Status::Plain => "plain",
                     Status::Built => "built",
@@ -127,16 +144,16 @@ async fn open_tap(app: tauri::AppHandle, state: State<'_, AppState>, path: Strin
                 load: p.load,
                 end: p.end,
                 entry: p.entry,
-                areas: p.areas,
+                areas: p.areas.clone(),
                 ok: p.ok,
                 copy_of: p.copy_of,
-                notes: p.notes,
+                notes: p.notes.clone(),
             };
-            prgs.push(p.prg);
             out
         })
         .collect();
-    *state.prgs.lock().unwrap() = prgs;
+    state.prgs.lock().unwrap().clear();
+    *state.programs.lock().unwrap() = Arc::new(info.programs);
     Ok(TapeOut {
         path,
         name,
@@ -148,6 +165,49 @@ async fn open_tap(app: tauri::AppHandle, state: State<'_, AppState>, path: Strin
         histogram: info.histogram,
         programs,
     })
+}
+
+/// Build all PRGs with the packer settings.
+#[tauri::command]
+async fn render(state: State<'_, AppState>, args: PackArgs) -> Result<Vec<RenderOut>, String> {
+    let o = Options {
+        pack: args.pack,
+        mode: if args.mode == "fast" { Mode::Fast } else { Mode::Strong },
+        effect: match args.effect.as_str() {
+            "border" => Effect::Border,
+            "text" => Effect::Text,
+            "both" => Effect::Both,
+            _ => Effect::None,
+        },
+        text: args.text,
+    };
+    let programs = state.programs.lock().unwrap().clone();
+    let (prgs, out) = tauri::async_runtime::spawn_blocking(move || {
+        let mut prgs = Vec::new();
+        let mut out = Vec::new();
+        for p in programs.iter() {
+            if p.status == Status::Failed || p.copy_of.is_some() {
+                prgs.push(Vec::new());
+                out.push(RenderOut::default());
+                continue;
+            }
+            match p.render(&o) {
+                Ok(r) => {
+                    out.push(RenderOut { size: r.prg.len(), packed: r.packed, notes: r.notes });
+                    prgs.push(r.prg);
+                }
+                Err(e) => {
+                    out.push(RenderOut { notes: vec![format!("error:{}", e)], ..Default::default() });
+                    prgs.push(Vec::new());
+                }
+            }
+        }
+        (prgs, out)
+    })
+    .await
+    .map_err(|_| "Interner Fehler beim Packen / internal error while packing".to_string())?;
+    *state.prgs.lock().unwrap() = prgs;
+    Ok(out)
 }
 
 fn write(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -200,7 +260,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![pick_file, open_tap, save_prg, save_all])
+        .invoke_handler(tauri::generate_handler![pick_file, open_tap, render, save_prg, save_all])
         .run(tauri::generate_context!())
         .expect("error while running C64-TAP-2-PRG");
 }
