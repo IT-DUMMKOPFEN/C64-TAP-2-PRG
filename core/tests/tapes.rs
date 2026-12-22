@@ -372,11 +372,108 @@ fn effects_do_not_damage_the_program() {
     let all = [Effect::None, Effect::Border, Effect::Text, Effect::Both];
     for (pack, mode) in [(false, Mode::Strong), (true, Mode::Strong), (true, Mode::Fast)] {
         for effect in all {
-            let x = p.render(&Options { pack, mode, effect, text: "IT-DUMMKOPFEN 2026!!".into() }).unwrap();
+            let x = p.render(&Options { pack, mode, effect, text: "IT-DUMMKOPFEN 2026!!".into(), menu: None }).unwrap();
             assert_eq!(x.packed, pack, "{:?}", x.notes);
             let ram = run_prg(&x.prg, 0x4000);
             assert_eq!(ram[0x0400..0x0800], screen[..]);
             assert_eq!(ram[0x4000..0x6000], game[..]);
         }
+    }
+}
+
+/// Small game: F1 starts, a life is lost every few seconds, 3 lives.
+const GAME: &str = "* = $0801
+        !byte $0b,$08,$0a,$00,$9e,$32,$30,$36,$31,$00,$00,$00
+        lda #$00
+        sta $0c01
+        sta $0c02
+title
+        jsr $ffe4
+        cmp #$85
+        bne title
+        lda #$03
+        sta $0c00
+play
+        ldx #$03
+        ldy #$00
+        lda #$00
+        sta $a2
+wait
+        lda $a2
+        bne wait
+wai2
+        lda $a2
+        beq wai2
+        dex
+        bne wait
+        inc $0c01
+        dec $0c00
+        bne play
+        inc $0c02
+        jmp title
+";
+
+#[test]
+fn cheat_search_and_menu() {
+    use tap2prg_core::cheat::{search, Kind};
+    use tap2prg_core::machine::Key;
+    use tap2prg_core::{Menu, Options};
+    let d = asm::assemble(GAME, &|_| None).unwrap().single().unwrap().1;
+    let mut w = Writer::default();
+    w.file(1, 0x0801, "LIVES", &d, None);
+    let r = analyze(&w.tap(), &mut |_| {}).unwrap();
+    let p = &r.programs[0];
+    let list = search(&p.source, &|_| {}, &|| false);
+    assert!(!list.is_empty(), "no cheat found");
+    assert_eq!((list[0].kind, list[0].addr), (Kind::Lives, 0x0c00));
+
+    // the menu must work with and without packing
+    for pack in [false, true] {
+        let menu = Menu { title: "Lives".into(), german: true, items: vec![("Unendlich Leben".into(), list[0].patches.clone())] };
+        let x = p.render(&Options { pack, menu: Some(menu), ..Default::default() }).unwrap();
+        for cheat in [false, true] {
+            let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+            let mut m = Machine::new(&t, &[], 0);
+            m.ram[0x0801..0x0801 + x.prg.len() - 2].copy_from_slice(&x.prg[2..]);
+            m.r.pc = 0x080d;
+            m.r.p &= !4;
+            let press = |m: &mut Machine, code: u8, ms: u64| {
+                m.key = Some(Key { col: 0, row: 4, code });
+                m.key_read = false;
+                let end = m.cyc + 100_000;
+                while m.cyc < end && m.halt.is_none() {
+                    m.step();
+                }
+                m.key = None;
+                let end = m.cyc + ms * 985;
+                while m.cyc < end && m.halt.is_none() {
+                    m.step();
+                }
+            };
+            if cheat {
+                press(&mut m, b'1', 300);
+            }
+            press(&mut m, 133, 3000); // F1: leave the menu
+            press(&mut m, 133, 90_000); // F1: start the game
+            assert_eq!(m.halt, None);
+            assert!(m.ram[0x0c01] >= 3, "game was played");
+            assert_eq!(m.ram[0x0c02] > 0, !cheat, "game over only without the cheat (packed {pack})");
+        }
+        // the same with the joystick: fire = on, up = "start", fire
+        let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+        let mut m = Machine::new(&t, &[], 0);
+        m.ram[0x0801..0x0801 + x.prg.len() - 2].copy_from_slice(&x.prg[2..]);
+        m.r.pc = 0x080d;
+        m.r.p &= !4;
+        for (joy, ms) in [(0, 300), (16, 100), (0, 100), (1, 100), (0, 100), (16, 100), (0, 3000)] {
+            m.joy = joy;
+            let end = m.cyc + ms * 985;
+            while m.cyc < end && m.halt.is_none() {
+                m.step();
+            }
+        }
+        let (at, v) = list[0].patches[0];
+        assert_eq!(m.ram[at as usize], v, "cheat switched on with the joystick");
+        assert!(m.r.pc >= 0xa000 || (0x080d..0x0900).contains(&m.r.pc), "game runs");
     }
 }

@@ -11,7 +11,7 @@
     <img src="logo.png" alt="" class="logo">
     <div class="title">
       <h1>C64-TAP-2-PRG</h1>
-      <span class="version">0.2</span>
+      <span class="version">0.3</span>
     </div>
     <div class="spacer"></div>
     <button id="btn-lang" class="ghost" title="Sprache / Language">EN</button>
@@ -23,8 +23,11 @@
     <section id="drop" class="drop">
       <div class="drop-inner">
         <div class="drop-icon">⇩</div>
-        <div data-i18n="drop">Tape (.tap) hierher ziehen</div>
-        <button id="btn-open" data-i18n="open">Datei öffnen …</button>
+        <div data-i18n="drop">Tapes (.tap) oder Ordner hierher ziehen</div>
+        <div class="row">
+          <button id="btn-open" data-i18n="open">Dateien …</button>
+          <button id="btn-folder" data-i18n="folder">Ordner …</button>
+        </div>
       </div>
       <div id="file-info" class="file-info hidden"></div>
     </section>
@@ -33,6 +36,14 @@
       <div id="busy-text" data-i18n="busy">Der eingebaute C64 lädt das Tape …</div>
       <div class="bar"><div id="bar"></div></div>
     </div>
+
+    <section id="tapes" class="tapes hidden">
+      <div class="head">
+        <h2 data-i18n="tapes">Tapes</h2>
+        <span class="hint" id="tapes-count"></span>
+      </div>
+      <div id="tape-list"></div>
+    </section>
 
     <section id="tape" class="tape hidden">
       <h2 data-i18n="tape">Tape</h2>
@@ -79,6 +90,14 @@
           <span class="hint" id="text-count">0/20</span>
           <span class="note" id="text-error"></span>
         </div>
+      </div>
+      <div class="opt-row">
+        <label data-i18n="cheats">Cheats</label>
+        <div class="choice" id="cheats">
+          <button data-v="no" data-i18n="no">Nein</button>
+          <button data-v="yes" data-i18n="yes">Ja</button>
+        </div>
+        <span class="hint" id="cheats-hint"></span>
       </div>
     </section>
 

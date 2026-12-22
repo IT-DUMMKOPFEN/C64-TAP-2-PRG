@@ -1,16 +1,47 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use tap2prg_core::{analyze, Effect, Mode, Options, Program, Status};
+use tap2prg_core::{analyze, cheat, Effect, Menu, Mode, Options, Program, Status};
 use tauri::{Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Default)]
 struct AppState {
-    programs: Mutex<Arc<Vec<Program>>>,
-    prgs: Mutex<Vec<Vec<u8>>>,
+    tapes: Mutex<HashMap<u32, Tape>>,
+    /// changes when the list is cleared: running searches stop
+    round: Arc<AtomicU32>,
+}
+
+#[derive(Default)]
+struct Tape {
+    programs: Arc<Vec<Program>>,
+    prgs: Vec<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+struct FileOut {
+    path: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct CheatOut {
+    kind: &'static str,
+    addr: u16,
+    start: u8,
+    score: u32,
+    patches: Vec<(u16, u8)>,
+}
+
+/// Cheat menu of one program.
+#[derive(Deserialize, Clone)]
+struct MenuArgs {
+    title: String,
+    items: Vec<(String, Vec<(u16, u8)>)>,
 }
 
 /// Packer settings from the window.
@@ -20,6 +51,9 @@ struct PackArgs {
     mode: String,
     effect: String,
     text: String,
+    german: bool,
+    /// one entry per program
+    menus: Vec<Option<MenuArgs>>,
 }
 
 /// Finished PRG of one program with these settings.
@@ -97,16 +131,102 @@ fn suggest(tape_name: &str, stem: &str, only_one: bool, used: &mut Vec<String>) 
     s
 }
 
+fn is_tap(p: &Path) -> bool {
+    p.extension().map_or(false, |e| e.eq_ignore_ascii_case("tap"))
+}
+
+fn collect(p: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if out.len() >= 5000 {
+        return;
+    }
+    if p.is_dir() {
+        if depth > 12 {
+            return;
+        }
+        let Ok(dir) = std::fs::read_dir(p) else { return };
+        // links are not followed, they could lead in circles
+        let mut list: Vec<PathBuf> = dir.flatten().filter(|e| e.file_type().map_or(false, |t| !t.is_symlink())).map(|e| e.path()).collect();
+        list.sort();
+        for e in list {
+            collect(&e, depth + 1, out);
+        }
+    } else if is_tap(p) {
+        out.push(p.to_path_buf());
+    }
+}
+
+/// All tapes in these files and folders (with subfolders).
 #[tauri::command]
-async fn pick_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    match app.dialog().file().add_filter("C64 TAP", &["tap", "TAP"]).add_filter("*", &["*"]).blocking_pick_file() {
+async fn find_tapes(paths: Vec<String>) -> Vec<FileOut> {
+    let mut out = Vec::new();
+    for p in &paths {
+        collect(Path::new(p), 0, &mut out);
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    out.into_iter()
+        .map(|p| FileOut { name: p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), path: p.to_string_lossy().to_string() })
+        .collect()
+}
+
+#[tauri::command]
+async fn pick_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let list = app.dialog().file().add_filter("C64 TAP", &["tap", "TAP"]).add_filter("*", &["*"]).blocking_pick_files().unwrap_or_default();
+    list.into_iter().map(|p| Ok(p.into_path().map_err(|e| e.to_string())?.to_string_lossy().to_string())).collect()
+}
+
+#[tauri::command]
+async fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    match app.dialog().file().blocking_pick_folder() {
         Some(p) => Ok(Some(p.into_path().map_err(|e| e.to_string())?.to_string_lossy().to_string())),
         None => Ok(None),
     }
 }
 
+/// Forget all tapes.
 #[tauri::command]
-async fn open_tap(app: tauri::AppHandle, state: State<'_, AppState>, path: String) -> Result<TapeOut, String> {
+async fn clear(state: State<'_, AppState>) -> Result<(), String> {
+    state.round.fetch_add(1, Ordering::Relaxed);
+    state.tapes.lock().unwrap().clear();
+    Ok(())
+}
+
+/// Let the built-in C64 play one program and look for cheats.
+#[tauri::command]
+async fn find_cheats(app: tauri::AppHandle, state: State<'_, AppState>, id: u32, index: usize) -> Result<Vec<CheatOut>, String> {
+    let programs = state.tapes.lock().unwrap().get(&id).map(|t| t.programs.clone()).ok_or("?")?;
+    let (round, start) = (state.round.clone(), state.round.load(Ordering::Relaxed));
+    let list = tauri::async_runtime::spawn_blocking(move || {
+        let Some(p) = programs.get(index) else { return vec![] };
+        cheat::search(
+            &p.source,
+            &|x| {
+                let _ = app.emit("progress", x);
+            },
+            &|| round.load(Ordering::Relaxed) != start,
+        )
+    })
+    .await
+    .map_err(|_| "Interner Fehler bei der Cheat-Suche / internal error in the cheat search".to_string())?;
+    Ok(list
+        .into_iter()
+        .map(|c| CheatOut {
+            kind: match c.kind {
+                cheat::Kind::Lives => "lives",
+                cheat::Kind::Time => "time",
+                cheat::Kind::Collision => "collision",
+                cheat::Kind::Counter => "counter",
+            },
+            addr: c.addr,
+            start: c.start,
+            score: c.score,
+            patches: c.patches,
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn open_tap(app: tauri::AppHandle, state: State<'_, AppState>, id: u32, path: String) -> Result<TapeOut, String> {
     let bytes = std::fs::read(&path).map_err(|e| format!("Datei kann nicht gelesen werden / cannot read file ({})", e))?;
     let size = bytes.len();
     let handle = app.clone();
@@ -152,8 +272,7 @@ async fn open_tap(app: tauri::AppHandle, state: State<'_, AppState>, path: Strin
             out
         })
         .collect();
-    state.prgs.lock().unwrap().clear();
-    *state.programs.lock().unwrap() = Arc::new(info.programs);
+    state.tapes.lock().unwrap().insert(id, Tape { programs: Arc::new(info.programs), prgs: vec![] });
     Ok(TapeOut {
         path,
         name,
@@ -169,7 +288,7 @@ async fn open_tap(app: tauri::AppHandle, state: State<'_, AppState>, path: Strin
 
 /// Build all PRGs with the packer settings.
 #[tauri::command]
-async fn render(state: State<'_, AppState>, args: PackArgs) -> Result<Vec<RenderOut>, String> {
+async fn render(state: State<'_, AppState>, id: u32, args: PackArgs) -> Result<Vec<RenderOut>, String> {
     let o = Options {
         pack: args.pack,
         mode: if args.mode == "fast" { Mode::Fast } else { Mode::Strong },
@@ -180,16 +299,22 @@ async fn render(state: State<'_, AppState>, args: PackArgs) -> Result<Vec<Render
             _ => Effect::None,
         },
         text: args.text,
+        menu: None,
     };
-    let programs = state.programs.lock().unwrap().clone();
+    let (menus, german) = (args.menus, args.german);
+    let programs = state.tapes.lock().unwrap().get(&id).map(|t| t.programs.clone()).ok_or("?")?;
     let (prgs, out) = tauri::async_runtime::spawn_blocking(move || {
         let mut prgs = Vec::new();
         let mut out = Vec::new();
-        for p in programs.iter() {
+        for (i, p) in programs.iter().enumerate() {
             if p.status == Status::Failed || p.copy_of.is_some() {
                 prgs.push(Vec::new());
                 out.push(RenderOut::default());
                 continue;
+            }
+            let mut o = o.clone();
+            if let Some(m) = menus.get(i).cloned().flatten() {
+                o.menu = Some(Menu { title: m.title, german, items: m.items });
             }
             match p.render(&o) {
                 Ok(r) => {
@@ -206,7 +331,9 @@ async fn render(state: State<'_, AppState>, args: PackArgs) -> Result<Vec<Render
     })
     .await
     .map_err(|_| "Interner Fehler beim Packen / internal error while packing".to_string())?;
-    *state.prgs.lock().unwrap() = prgs;
+    if let Some(t) = state.tapes.lock().unwrap().get_mut(&id) {
+        t.prgs = prgs;
+    }
     Ok(out)
 }
 
@@ -214,13 +341,13 @@ fn write(path: &Path, data: &[u8]) -> Result<(), String> {
     std::fs::write(path, data).map_err(|e| format!("Speichern fehlgeschlagen / saving failed ({}: {})", path.display(), e))
 }
 
-fn prg(state: &AppState, index: usize) -> Result<Vec<u8>, String> {
-    state.prgs.lock().unwrap().get(index).filter(|p| !p.is_empty()).cloned().ok_or_else(|| "Kein PRG vorhanden / no PRG available".into())
+fn prg(state: &AppState, id: u32, index: usize) -> Result<Vec<u8>, String> {
+    state.tapes.lock().unwrap().get(&id).and_then(|t| t.prgs.get(index)).filter(|p| !p.is_empty()).cloned().ok_or_else(|| "Kein PRG vorhanden / no PRG available".into())
 }
 
 #[tauri::command]
-async fn save_prg(app: tauri::AppHandle, state: State<'_, AppState>, index: usize, name: String) -> Result<Option<String>, String> {
-    let data = prg(&state, index)?;
+async fn save_prg(app: tauri::AppHandle, state: State<'_, AppState>, id: u32, index: usize, name: String) -> Result<Option<String>, String> {
+    let data = prg(&state, id, index)?;
     let n = clean(&name);
     let n = if n.is_empty() { "program".into() } else { n };
     let Some(p) = app.dialog().file().set_file_name(format!("{}.prg", n)).add_filter("C64 PRG", &["prg"]).blocking_save_file() else {
@@ -236,13 +363,12 @@ async fn save_prg(app: tauri::AppHandle, state: State<'_, AppState>, index: usiz
     Ok(Some(path.to_string_lossy().to_string()))
 }
 
-/// Save several programs into one folder. Existing files are never replaced.
+/// Save programs of one tape into a folder. Existing files are never replaced.
 #[tauri::command]
-async fn save_all(app: tauri::AppHandle, state: State<'_, AppState>, items: Vec<(usize, String)>) -> Result<Option<(usize, String)>, String> {
-    let Some(dir) = app.dialog().file().blocking_pick_folder() else { return Ok(None) };
-    let dir = dir.into_path().map_err(|e| e.to_string())?;
+async fn save_to(state: State<'_, AppState>, dir: String, id: u32, items: Vec<(usize, String)>) -> Result<usize, String> {
+    let dir = PathBuf::from(dir);
     for (index, name) in &items {
-        let data = prg(&state, *index)?;
+        let data = prg(&state, id, *index)?;
         let n = clean(name);
         let n = if n.is_empty() { "program".into() } else { n };
         let mut path = dir.join(format!("{}.prg", n));
@@ -253,14 +379,14 @@ async fn save_all(app: tauri::AppHandle, state: State<'_, AppState>, items: Vec<
         }
         write(&path, &data)?;
     }
-    Ok(Some((items.len(), dir.to_string_lossy().to_string())))
+    Ok(items.len())
 }
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![pick_file, open_tap, render, save_prg, save_all])
+        .invoke_handler(tauri::generate_handler![find_tapes, pick_files, pick_folder, clear, open_tap, find_cheats, render, save_prg, save_to])
         .run(tauri::generate_context!())
         .expect("error while running C64-TAP-2-PRG");
 }

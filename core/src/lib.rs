@@ -7,13 +7,15 @@
 //! 4. `turbo`   finds saved Turbo Tape 64 files without a loader
 
 pub mod analyze;
+pub mod cheat;
 pub mod cpu;
 pub mod freeze;
 pub mod machine;
 pub mod rom;
 pub mod tap;
 pub mod turbo;
+pub mod vic;
 
 pub use analyze::{analyze, Output, Program, Status, TapeInfo};
 pub use c64pack_core::{pack::Effect, Mode};
-pub use freeze::Options;
+pub use freeze::{Menu, Options};

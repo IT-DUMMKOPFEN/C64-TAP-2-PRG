@@ -37,6 +37,11 @@ impl Program {
     pub fn render(&self, o: &Options) -> Result<Output, String> {
         match &self.source {
             Source::None => Err("Kein PRG vorhanden / no PRG available".into()),
+            // the menu needs the unpacker of the memory version
+            Source::File { prg, run: true } if o.menu.as_ref().map_or(false, |m| !m.items.is_empty()) => {
+                let b = freeze::build(&Snapshot::from_file(prg), Entry::Basic, false, o)?;
+                Ok(Output { prg: b.prg, packed: b.packed, notes: b.notes })
+            }
             Source::File { prg, run } => {
                 if !o.pack || !run {
                     let notes = if o.pack { vec!["packstart".into()] } else { vec![] };

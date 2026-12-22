@@ -63,6 +63,10 @@ pub fn call(m: &mut Machine, pc: u16) {
                     }
                 }
             }
+            // keyboard scan
+            let k = m.key.map_or(64, |k| k.col * 8 + k.row);
+            m.ram[0xc5] = m.ram[0xcb];
+            m.ram[0xcb] = k;
             // PLAY is always pressed: motor runs unless locked by $C0
             if m.ram[0xc0] == 0 {
                 motor(m, true);
@@ -110,6 +114,9 @@ pub fn call(m: &mut Machine, pc: u16) {
                     13
                 } else if m.press {
                     32
+                } else if let Some(k) = m.key.filter(|_| !m.key_read) {
+                    m.key_read = true;
+                    k.code
                 } else {
                     0
                 };

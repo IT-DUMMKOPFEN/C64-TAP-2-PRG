@@ -9,9 +9,9 @@ Für Windows 11, macOS (Apple Silicon und Intel) und Linux. Oberfläche in Deuts
 
 ## So geht es
 
-1. TAP-Datei in das Fenster ziehen.
+1. Eine oder mehrere TAP-Dateien oder ganze Ordner (mit Unterordnern) in das Fenster ziehen.
 2. Kurz warten.
-3. Speichern. Das PRG wird normal geladen und mit `RUN` gestartet.
+3. Einzeln oder alles auf einmal in einen Ordner speichern. Vorhandene Dateien werden nicht überschrieben. Das PRG wird normal geladen und mit `RUN` gestartet.
 
 ## Packen
 
@@ -19,6 +19,18 @@ Unter „Ausgabe“ wählst du, ob gepackt wird:
 
 - **Nein**: Das PRG bleibt ungepackt. Belegt ein Programm fast den ganzen Speicher, passt es nur gepackt in ein PRG. Dann wird es trotzdem gepackt und die App zeigt das an.
 - **Ja**: Packmodus Stark (kleinste Datei) oder Schnell. Beim Entpacken können der Rahmen, ein eigener Text (max. 20 Zeichen, unten rechts) oder beides blinken.
+
+## Cheats
+
+Mit „Cheats: Ja“ sucht das Programm selbst nach Cheats:
+
+- Der eingebaute C64 spielt das Spiel an (Starttasten, Joystick, Sprite-Kollisionen) und beobachtet, welche Zähler sinken. Daraus erkennt er zum Beispiel die Leben.
+- In einem zweiten Lauf prüft er, ob der Cheat wirkt und das Spiel weiterläuft. Unsichere Funde sind markiert und nicht vorausgewählt.
+- Namen lassen sich ändern, eigene POKEs ergänzen (höchstens 9 Cheats).
+
+Das PRG zeigt dann beim Start einen **Cheat-Selektor**: Cursortasten oder Joystick in Port 2 zum Wählen, RETURN oder Feuer zum Umschalten, F1 startet das Spiel.
+
+Nicht jedes Spiel lässt sich automatisch spielen, dann findet die Suche nichts.
 
 ## Wie es funktioniert
 
@@ -61,6 +73,8 @@ Turns C64 tapes (`.tap`) into ready-to-run `.prg` files, for Windows 11, macOS (
 Drop a TAP file into the window, wait a moment, save the PRG, load it and type `RUN`.
 
 Normal recordings are copied byte by byte. For everything else a small built-in C64 runs the original loader from the tape, even encrypted or multi-part ones, and saves the finished memory as one PRG. Packing is optional (strong or fast), with a flashing border, your own text or both while unpacking. Programs that use nearly the whole memory are always packed because they do not fit otherwise. No Commodore ROMs are included.
+
+Drop single tapes or whole folders. With "Cheats: Yes" the built-in C64 plays each game, finds counters such as lives, checks the cheat in a second run and adds a cheat selector (keyboard or joystick 2) to the PRG. You can add your own POKEs.
 
 Limits: games that load more levels later are only converted up to the start of the game, and some copy protection loaders may fail.
 

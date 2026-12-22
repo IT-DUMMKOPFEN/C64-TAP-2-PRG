@@ -17,11 +17,110 @@ pub struct Options {
     pub effect: Effect,
     /// shown at the bottom right while unpacking (max. 20 characters)
     pub text: String,
+    /// cheat menu at the start
+    pub menu: Option<Menu>,
+}
+
+/// Selector that is shown before the program starts.
+#[derive(Clone, Debug, Default)]
+pub struct Menu {
+    pub title: String,
+    pub german: bool,
+    /// label and changes in memory
+    pub items: Vec<(String, Vec<(u16, u8)>)>,
+}
+
+pub const MAX_CHEATS: usize = 9;
+pub const MAX_LABEL: usize = 26;
+
+/// Screen codes; umlauts become AE, OE, UE, anything unknown a space.
+fn screen(text: &str, max: usize) -> Vec<u8> {
+    let t = text.to_uppercase().replace('Ä', "AE").replace('Ö', "OE").replace('Ü', "UE").replace('ẞ', "SS");
+    let mut v: Vec<u8> = t.chars().map(|c| screen_codes(&c.to_string()).ok().and_then(|v| v.first().copied()).unwrap_or(0x20)).collect();
+    v.truncate(max);
+    v
+}
+
+impl Menu {
+    fn check(&self) -> Result<(), String> {
+        if self.items.len() > MAX_CHEATS {
+            return Err("Höchstens 9 Cheats sind möglich / no more than 9 cheats are possible".into());
+        }
+        if self.items.iter().map(|i| i.1.len()).sum::<usize>() > 60 {
+            return Err("Die Cheats ändern zu viele Speicherstellen / the cheats change too many memory locations".into());
+        }
+        Ok(())
+    }
+
+    /// Runs with the KERNAL before anything is unpacked. The answers are
+    /// written into the unpacker (st_e+3...) which is still part of the file.
+    fn source(&self) -> String {
+        let n = self.items.len();
+        let first = 7u32;
+        let step = 2;
+        let row = |r: u32, c: u32| 0x0400 + r * 40 + c;
+        let mut text: Vec<(u32, u8, Vec<u8>)> = Vec::new();
+        let mut center = |r: u32, color: u8, t: &str| {
+            let v = screen(t, 38);
+            text.push((row(r, (40 - v.len() as u32) / 2), color, v));
+        };
+        let l = |de: &'static str, en: &'static str| if self.german { de } else { en };
+        center(1, 1, &self.title);
+        center(3, 14, l("CHEAT-SELEKTOR", "CHEAT SELECTOR"));
+        center(21, 15, l("CRSR ODER JOYSTICK 2: WAEHLEN", "CRSR OR JOYSTICK 2: MOVE"));
+        center(22, 15, l("RETURN ODER FEUER: AENDERN", "RETURN OR FIRE: CHANGE"));
+        center(23, 15, l("F1: SPIEL STARTEN", "F1: START GAME"));
+        let gap = if n > 6 { 1 } else { step };
+        let rows: Vec<u32> = (0..n as u32).map(|i| first + i * gap).chain([first + n as u32 * gap + 1]).collect();
+        for (i, (label, _)) in self.items.iter().enumerate() {
+            let mut v = vec![0x31 + i as u8, 0x20];
+            v.extend(screen(label, MAX_LABEL));
+            text.push((row(rows[i], 5), 13, v));
+        }
+        text.push((row(rows[n], 5), 7, screen(l("SPIEL STARTEN", "START GAME"), 30)));
+
+        let bytes = |v: &[u8]| -> String {
+            v.chunks(16).map(|c| format!("        !byte {}\n", c.iter().map(|b| format!("${:02X}", b)).collect::<Vec<_>>().join(","))).collect()
+        };
+        let mut s = String::from(
+            "        cld\n        lda #0\n        sta $d020\n        sta $d021\n        jsr $e544\nmn_t\n        jsr mn_get\n        sta $fb\n        sta $fd\n        jsr mn_get\n        beq mn_draw\n        sta $fc\n        clc\n        adc #$d4\n        sta $fe\n        jsr mn_get\n        sta mn_c+1\n        ldy #0\nmn_tl\n        jsr mn_get\n        cmp #$ff\n        beq mn_t\n        sta ($fb),y\nmn_c\n        lda #0\n        sta ($fd),y\n        iny\n        bne mn_tl\n",
+        );
+        s += &format!("mn_draw\n        ldx #0\nmn_d1\n        lda mn_lo,x\n        sta $fb\n        sta $fd\n        lda mn_hi,x\n        sta $fc\n        clc\n        adc #$d4\n        sta $fe\n        ldy #0\n        lda #1\n        sta ($fd),y\n        lda #$20\n        cpx mn_cur\n        bne mn_d2\n        lda #$3e\nmn_d2\n        sta ($fb),y\n        cpx #{n}\n        beq mn_loop\n        stx mn_x+1\n        lda st_e+3,x\n        beq mn_d3\n        lda #4\nmn_d3\n        tax\n        ldy #31\nmn_d4\n        lda mn_word,x\n        sta ($fb),y\n        lda mn_wcol,x\n        sta ($fd),y\n        inx\n        iny\n        cpy #35\n        bne mn_d4\nmn_x\n        ldx #0\n        inx\n        bne mn_d1\n");
+        // joystick: only changes count, short wait against bouncing contacts
+        s += "mn_loop\n        jsr $ffe4\n        bne mn_key\n        lda $dc00\n        and #$1f\n        cmp mn_joy\n        beq mn_loop\n        sta mn_joy\n        ldy #12\nmn_w\n        dex\n        bne mn_w\n        dey\n        bne mn_w\n        lsr\n        bcc mn_up\n        lsr\n        bcc mn_down\n        and #4\n        beq mn_do\n        bne mn_loop\n";
+        s += &format!("mn_key\n        cmp #$11\n        beq mn_down\n        cmp #$91\n        beq mn_up\n        cmp #$0d\n        beq mn_do\n        cmp #$20\n        beq mn_do\n        cmp #$85\n        bne mn_k1\n        jmp mn_go\nmn_k1\n        sec\n        sbc #$31\n        cmp #{n}\n        bcs mn_loop\n        tax\n        bcc mn_tog\n");
+        s += &format!("mn_up\n        ldx mn_cur\n        bne mn_u1\n        ldx #{}\nmn_u1\n        dex\n        stx mn_cur\n        jmp mn_draw\nmn_down\n        ldx mn_cur\n        inx\n        cpx #{}\n        bne mn_e1\n        ldx #0\nmn_e1\n        stx mn_cur\n        jmp mn_draw\n", n + 1, n + 1);
+        s += &format!("mn_do\n        ldx mn_cur\n        cpx #{n}\n        beq mn_go\nmn_tog\n        lda st_e+3,x\n        eor #1\n        sta st_e+3,x\n        jmp mn_draw\n");
+        // clean up: the program must not notice the menu
+        s += "mn_go\n        lda $dc00\n        and #$10\n        beq mn_go\n        jsr $e544\n        lda #$0e\n        sta $d020\n        lda #$06\n        sta $d021\n        lda #0\n        sta $c6\n        sta $fb\n        sta $fc\n        sta $fd\n        sta $fe\n        jmp st_go\n";
+        s += "mn_get\n        lda mn_txt\n        inc mn_get+1\n        bne mn_g1\n        inc mn_get+2\nmn_g1\n        cmp #0\n        rts\n";
+        s += &format!("mn_cur\n        !byte 0\nmn_joy\n        !byte $1f\nmn_word\n{}mn_wcol\n        !byte 10,10,10,10,5,5,5,5\n", bytes(&[screen(l("NEIN", "NO  "), 4), screen(l("JA  ", "YES "), 4)].concat()));
+        s += &format!("mn_lo\n{}mn_hi\n{}mn_txt\n", bytes(&rows.iter().map(|r| row(*r, 3) as u8).collect::<Vec<_>>()), bytes(&rows.iter().map(|r| (row(*r, 3) >> 8) as u8).collect::<Vec<_>>()));
+        for (a, c, v) in &text {
+            s += &bytes(&[&[*a as u8, (*a >> 8) as u8, *c], &v[..], &[0xff]].concat());
+        }
+        s += "        !byte 0,0\n";
+        s
+    }
+
+    /// Changes the finished memory for every cheat that was chosen.
+    fn apply(&self) -> &'static str {
+        "        lda #$34\n        sta $01\n        ldx #0\nch_l\n        ldy ch_tab,x\n        bmi ch_e\n        lda ch_on,y\n        beq ch_s\n        lda ch_tab+1,x\n        sta ch_st+1\n        lda ch_tab+2,x\n        sta ch_st+2\n        lda ch_tab+3,x\nch_st\n        sta $ffff\nch_s\n        inx\n        inx\n        inx\n        inx\n        bne ch_l\nch_e\n"
+    }
+    fn table(&self) -> String {
+        let mut s = String::from("ch_tab\n");
+        for (i, (_, p)) in self.items.iter().enumerate() {
+            for (a, v) in p {
+                s += &format!("        !byte {},${:02X},${:02X},${:02X}\n", i, a & 255, a >> 8, v);
+            }
+        }
+        s + "        !byte $ff\n"
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { pack: true, mode: Mode::Strong, effect: Effect::None, text: String::new() }
+        Options { pack: true, mode: Mode::Strong, effect: Effect::None, text: String::new(), menu: None }
     }
 }
 
@@ -30,6 +129,7 @@ pub fn check_options(o: &Options) -> Result<(), String> {
     Fx::new(o, Pack::Crunch(o.mode)).map(|_| ())
 }
 
+#[derive(Clone)]
 /// Everything of the C64 that is needed to build a PRG later.
 pub struct Snapshot {
     r: Regs,
@@ -62,6 +162,39 @@ impl Snapshot {
             cia2: m.cia2.clone(),
             cia_wrote: m.cia_wrote,
         }
+    }
+    /// C64 that continues exactly here.
+    pub fn machine<'a>(&self, tap: &'a Tap, entry: Entry) -> Machine<'a> {
+        let mut m = Machine::new(tap, &[], 0);
+        m.r = self.r;
+        m.ram = self.ram.clone();
+        m.color = self.color.clone();
+        m.vic = self.vic;
+        m.cia1 = self.cia1.clone();
+        m.cia2 = self.cia2.clone();
+        // timers start again, there is no tape
+        m.restart_timers();
+        if entry == Entry::Basic {
+            m.r.pc = 0xa871;
+            m.r.p &= !I;
+        }
+        m
+    }
+    pub fn ram(&self) -> &[u8] {
+        &self.ram
+    }
+    /// C64 after LOAD of a normal file at $0801.
+    pub fn from_file(prg: &[u8]) -> Snapshot {
+        let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+        let mut m = Machine::new(&tap, &[], 0);
+        let s = u16::from_le_bytes([prg[0], prg[1]]) as usize;
+        let e = s + prg.len() - 2;
+        m.ram[s..e].copy_from_slice(&prg[2..]);
+        m.wrote[s..e].fill(W_LOAD);
+        for a in [0x2d, 0x2f, 0x31] {
+            m.poke16(a, e as u16);
+        }
+        Snapshot::new(&m)
     }
     fn peek16(&self, a: u16) -> u16 {
         self.ram[a as usize] as u16 | (self.ram[a as usize + 1] as u16) << 8
@@ -331,11 +464,15 @@ fn chips(m: &Snapshot, r: &mut Runs) {
     }
 }
 
-fn hole_source(m: &Snapshot, at: u32, entry: Entry, mode: Pack, fx: &Fx, mv: (u32, u32, u32), segs: &[(u32, u32)], table: &[u8], color: &[u8], wipe: Option<usize>) -> String {
+fn hole_source(m: &Snapshot, at: u32, entry: Entry, mode: Pack, fx: &Fx, mv: (u32, u32, u32), segs: &[(u32, u32)], table: &[u8], color: &[u8], wipe: Option<usize>, menu: Option<&Menu>) -> String {
     let (from, to, len) = mv;
     let mut s = format!("DC_ZP = ${:02X}\n", ZP);
     s += &decrunch::zp_defs();
     s += &format!("        * = ${:04X}\n", at);
+    if let Some(c) = menu {
+        // the answers of the menu, always 3 bytes behind the start
+        s += &format!("        jmp ho_go\nch_on\n        !fill {}, 0\nho_go\n", c.items.len());
+    }
     s += &fx.begin();
     // move packed data to the end of the memory, last byte first
     let (h, l) = (len >> 8, len & 255);
@@ -358,6 +495,9 @@ fn hole_source(m: &Snapshot, at: u32, entry: Entry, mode: Pack, fx: &Fx, mv: (u3
         s += "        lda #<cr_tab\n        sta dc_src\n        lda #>cr_tab\n        sta dc_src+1\n        lda #$00\n        sta dc_dst\n        lda #$d8\n        sta dc_dst+1\n        jsr dc_decrunch\n";
     }
     s += "rs_run\n        jsr rs_get\n        beq rs_e\n        tax\n        jsr rs_get\n        sta rs_st+1\n        jsr rs_get\n        sta rs_st+2\nrs_cp\n        jsr rs_get\nrs_st\n        sta $ffff\n        inc rs_st+1\n        bne rs_n\n        inc rs_st+2\nrs_n\n        dex\n        bne rs_cp\n        beq rs_run\nrs_e\n        lda $dc0d\n        lda $dd0d\n";
+    if let Some(c) = menu {
+        s += c.apply();
+    }
     match entry {
         Entry::Basic => {
             s += "        lda #$37\n        sta $01\n        cli\n        jsr $a659\nfr_go\n        jmp $a7ae\n";
@@ -370,6 +510,9 @@ fn hole_source(m: &Snapshot, at: u32, entry: Entry, mode: Pack, fx: &Fx, mv: (u3
     s += "rs_get\n        lda rs_tab\n        inc rs_get+1\n        bne rs_g\n        inc rs_get+2\nrs_g\n        cmp #0\n        rts\n";
     s += &mode.routine(&fx.token());
     s += &fx.data();
+    if let Some(c) = menu {
+        s += &c.table();
+    }
     s += "sg_tab\n";
     for (d, src) in segs {
         s += &format!("        !byte ${:02X},${:02X},${:02X},${:02X}\n", d >> 8, d & 255, src & 255, src >> 8);
@@ -387,6 +530,10 @@ fn hole_source(m: &Snapshot, at: u32, entry: Entry, mode: Pack, fx: &Fx, mv: (u3
 
 /// `low`: the program still needs what the loader left in $0200-$03FF.
 pub fn build(m: &Snapshot, entry: Entry, low: bool, o: &Options) -> Result<Built, String> {
+    let menu = o.menu.as_ref().filter(|c| !c.items.is_empty());
+    if let Some(c) = menu {
+        c.check()?;
+    }
     let mut last = String::new();
     let other = if o.mode == Mode::Strong { Mode::Fast } else { Mode::Strong };
     let mut tries = Vec::new();
@@ -401,11 +548,11 @@ pub fn build(m: &Snapshot, entry: Entry, low: bool, o: &Options) -> Result<Built
         let clean = clean && entry == Entry::Jump;
         let fx = Fx::new(o, pack)?;
         let mut full = None;
-        let mut r = build_mode(m, entry, pack, &fx, low, clean, None, &mut full);
+        let mut r = build_mode(m, entry, pack, &fx, menu, low, clean, None, &mut full);
         if let (Err(_), Some(w)) = (&r, full) {
             // no free memory: borrow an area filled with one value and
             // clean it afterwards
-            r = build_mode(m, entry, pack, &fx, low, clean, Some(w), &mut None);
+            r = build_mode(m, entry, pack, &fx, menu, low, clean, Some(w), &mut None);
         }
         match r {
             Ok(mut b) => {
@@ -451,7 +598,7 @@ fn go_source(m: &Snapshot) -> String {
 
 /// `wipe`: (address, pages) of a borrowed area. `full` is set when the build
 /// fails only because there is no free memory.
-fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, low: bool, clean: bool, wipe: Option<(u32, u32)>, full: &mut Option<(u32, u32)>) -> Result<Built, String> {
+fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, menu: Option<&Menu>, low: bool, clean: bool, wipe: Option<(u32, u32)>, full: &mut Option<(u32, u32)>) -> Result<Built, String> {
     let from = if low { 0x0200 } else { 0x0400 };
     let mut gap = 64;
     let mut segs = merge(&m.wrote, from, gap);
@@ -574,26 +721,32 @@ fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, low: bool, clean:
     let p = TOP - plen;
 
     let assemble = |at: u32, from: u32| -> Result<(Vec<u8>, u16), String> {
-        let a = asm::assemble(&hole_source(m, at, entry, mode, fx, (from, p, plen), &starts, &table, &color, wipe.map(|_| wipe_at)), &|_| None)?;
+        let a = asm::assemble(&hole_source(m, at, entry, mode, fx, (from, p, plen), &starts, &table, &color, wipe.map(|_| wipe_at), menu), &|_| None)?;
         let go = a.sym("fr_go")?;
         Ok((a.single()?.1, go))
     };
     let clen = assemble(0xc000, 0x2000)?.0.len() as u32;
     // stub: 12 bytes BASIC + copy loop
-    let stub = |hole: u32| -> Result<Vec<u8>, String> {
+    let stub = |hole: u32| -> Result<(Vec<u8>, u16, u16), String> {
         let pages = (clen + 255) / 256;
-        let mut s = String::from("* = $0801\n!byte $0b,$08,$0a,$00,$9e,$32,$30,$36,$31,$00,$00,$00\n        sei\n        ldx #0\nst_l\n");
+        let mut s = String::from("* = $0801\n!byte $0b,$08,$0a,$00,$9e,$32,$30,$36,$31,$00,$00,$00\n");
+        if let Some(c) = menu {
+            s += &c.source();
+        }
+        s += "st_go\n        sei\n        ldx #0\nst_l\n";
         for k in 0..pages {
             s += &format!("        lda st_e+{},x\n        sta ${:04X},x\n", k * 256, hole + k * 256);
         }
         s += &format!("        inx\n        bne st_l\n        lda #$34\n        sta $01\n        jmp ${:04X}\nst_e\n", hole);
-        Ok(asm::assemble(&s, &|_| None)?.single()?.1)
+        let a = asm::assemble(&s, &|_| None)?;
+        let (go, flags) = (a.sym("st_go")?, a.sym("st_e")? + 3);
+        Ok((a.single()?.1, go, flags))
     };
     let pages = (clen + 255) / 256;
     if pages > 6 {
         return Err("Zu viele Einzeldaten / too much scattered data".into());
     }
-    let slen = stub(0xc000)?.len() as u32;
+    let slen = stub(0xc000)?.0.len() as u32;
     let from = 0x0801 + slen + clen;
     let file_end = from + plen;
     if file_end > 0xd000 {
@@ -627,12 +780,17 @@ fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, low: bool, clean:
     };
     let (code, go) = assemble(hole, from)?;
     let mut prg = vec![0x01, 0x08];
-    prg.extend(stub(hole)?);
+    let (stub, begin, flags) = stub(hole)?;
+    prg.extend(stub);
     prg.extend(&code);
     prg.extend(&packed);
 
     let check_color = !color.is_empty() || !m.color_wrote;
-    verify(m, &prg, wipe_go.unwrap_or(go), &shown, entry, check_color)?;
+    let end = wipe_go.unwrap_or(go);
+    verify(m, &prg, begin, end, &shown, entry, check_color, None)?;
+    if let Some(c) = menu {
+        verify(m, &prg, begin, end, &shown, entry, check_color, Some((c, flags)))?;
+    }
     Ok(Built { prg, areas: shown, entry: if entry == Entry::Jump { Some(m.r.pc) } else { None }, packed: true, notes })
 }
 
@@ -654,15 +812,26 @@ fn same_value(m: &Snapshot, runs: &Runs, from: u32, to: u32, pages: u32) -> Opti
 }
 
 /// Start the new PRG in the emulator and compare memory and registers.
-fn verify(m: &Snapshot, prg: &[u8], go: u16, segs: &[(u32, u32)], entry: Entry, color: bool) -> Result<(), String> {
+/// `cheats`: all cheats of the menu switched on (address of the answers).
+#[allow(clippy::too_many_arguments)]
+fn verify(m: &Snapshot, prg: &[u8], begin: u16, go: u16, segs: &[(u32, u32)], entry: Entry, color: bool, cheats: Option<(&Menu, u16)>) -> Result<(), String> {
     let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
     let mut t = Machine::new(&tap, &[], 0);
     t.ram[0x0801..0x0801 + prg.len() - 2].copy_from_slice(&prg[2..]);
-    t.r.pc = 0x080d;
+    t.r.pc = begin;
+    let mut want = std::borrow::Cow::Borrowed(&m.ram);
+    if let Some((c, flags)) = cheats {
+        for (i, (_, p)) in c.items.iter().enumerate() {
+            t.ram[flags as usize + i] = 1;
+            for (a, v) in p {
+                want.to_mut()[*a as usize] = *v;
+            }
+        }
+    }
     while t.r.pc != go && t.halt.is_none() && t.cyc < 200_000_000 {
         t.step();
     }
-    let same = |a: u32, b: u32| t.ram[a as usize..b as usize] == m.ram[a as usize..b as usize];
+    let same = |a: u32, b: u32| t.ram[a as usize..b as usize] == want[a as usize..b as usize];
     let regs = entry == Entry::Basic || (t.r.a, t.r.x, t.r.y, t.r.sp, t.r.p & I) == (m.r.a, m.r.x, m.r.y, m.r.sp, m.r.p & I);
     let colors = !color || t.color[..1000] == m.color[..1000];
     // effects must not leave traces

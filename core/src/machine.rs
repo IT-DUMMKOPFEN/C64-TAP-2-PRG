@@ -167,6 +167,14 @@ pub enum Halt {
     TapeEnd,
 }
 
+/// One key: position in the matrix and code from GETIN.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Key {
+    pub col: u8,
+    pub row: u8,
+    pub code: u8,
+}
+
 #[derive(Clone)]
 pub struct Machine<'a> {
     pub r: Regs,
@@ -196,6 +204,18 @@ pub struct Machine<'a> {
     pub booted: bool,
     /// key/fire "pressed" at the moment
     pub press: bool,
+    /// joystick lines of both ports (bit 0-4: up, down, left, right, fire)
+    pub joy: u8,
+    /// pressed key
+    pub key: Option<Key>,
+    /// GETIN returned the key already
+    pub key_read: bool,
+    /// sprites are only drawn (for collisions) while searching cheats
+    pub sprites: bool,
+    line_at: u64,
+    /// $D01E, $D01F
+    pub collisions: [u8; 2],
+    pub watch: Option<Box<crate::cheat::Watch>>,
 
     // tape
     pub tap: &'a Tap,
@@ -255,6 +275,13 @@ impl<'a> Machine<'a> {
             halt: None,
             booted: false,
             press: false,
+            joy: 0,
+            key: None,
+            key_read: false,
+            sprites: false,
+            line_at: u64::MAX,
+            collisions: [0; 2],
+            watch: None,
             tap,
             blocks,
             pos,
@@ -361,6 +388,19 @@ impl<'a> Machine<'a> {
         self.next_event = 0;
     }
 
+    /// Let the CIA timers of a copied machine run from now on.
+    pub fn restart_timers(&mut self) {
+        let now = self.cyc;
+        for c in [&mut self.cia1, &mut self.cia2] {
+            c.icr = 0;
+            for t in 0..2 {
+                let v = c.cr[t] | 0x10;
+                c.write(14 + t as u16, v, now);
+            }
+        }
+        self.schedule_raster();
+    }
+
     pub fn poke16(&mut self, a: u16, v: u16) {
         self.ram[a as usize] = v as u8;
         self.ram[a.wrapping_add(1) as usize] = (v >> 8) as u8;
@@ -405,12 +445,22 @@ impl<'a> Machine<'a> {
             self.vic_irq |= 1;
             self.vic_line_irq_at += CYCLES_PER_LINE * LINES;
         }
+        if self.line_at <= now {
+            crate::vic::line(self);
+            self.line_at += CYCLES_PER_LINE;
+        }
         self.reschedule();
     }
-    fn reschedule(&mut self) {
-        self.next_event = self.cia1.next().min(self.cia2.next()).min(self.tape_at).min(self.vic_line_irq_at);
+    /// Switch the sprite unit on.
+    pub fn sprites_on(&mut self) {
+        self.sprites = true;
+        self.line_at = (self.cyc / CYCLES_PER_LINE + 1) * CYCLES_PER_LINE;
+        self.next_event = 0;
     }
-    fn raster(&self) -> u64 {
+    fn reschedule(&mut self) {
+        self.next_event = self.cia1.next().min(self.cia2.next()).min(self.tape_at).min(self.vic_line_irq_at).min(self.line_at);
+    }
+    pub fn raster(&self) -> u64 {
         (self.cyc / CYCLES_PER_LINE) % LINES
     }
     fn schedule_raster(&mut self) {
@@ -521,7 +571,7 @@ impl<'a> Machine<'a> {
                     0x18 => self.vic[r] | 1,
                     0x19 => self.vic_irq | 0x70 | if self.vic_irq & self.vic[0x1a] & 0x0f != 0 { 0x80 } else { 0 },
                     0x1a => self.vic[r] | 0xf0,
-                    0x1e | 0x1f => 0,
+                    0x1e | 0x1f => std::mem::take(&mut self.collisions[r - 0x1e]),
                     0x20..=0x2e => self.vic[r] | 0xf0,
                     0x2f..=0x3f => 0xff,
                     _ => self.vic[r],
@@ -543,6 +593,15 @@ impl<'a> Machine<'a> {
                             v &= 0xef;
                         }
                         let i = r as usize;
+                        v &= !self.joy;
+                        if let Some(k) = self.key {
+                            // the other port selects rows/columns
+                            let other = self.cia1.port[1 - i] | !self.cia1.ddr[1 - i];
+                            let (mine, sel) = if i == 1 { (k.row, k.col) } else { (k.col, k.row) };
+                            if other >> sel & 1 == 0 {
+                                v &= !(1 << mine);
+                            }
+                        }
                         (self.cia1.port[i] | !self.cia1.ddr[i]) & v
                     }
                     13 => {
@@ -666,6 +725,14 @@ impl<'a> Machine<'a> {
         }
         if self.ran_epoch {
             self.ran[pc as usize] = true;
+        }
+        if self.watch.is_some() {
+            crate::cheat::before(self);
+            if !self.exec() {
+                self.halt = Some(Halt::Jam(pc));
+            }
+            crate::cheat::after(self);
+            return;
         }
         if !self.exec() {
             self.halt = Some(Halt::Jam(pc));

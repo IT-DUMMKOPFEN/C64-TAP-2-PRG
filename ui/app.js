@@ -4,8 +4,9 @@ const T = window.__TAURI__;
 const invoke = (cmd, args) => T.core.invoke(cmd, args);
 const $ = (id) => document.getElementById(id);
 
-const state = { lang: "de", tape: null, names: [], busy: false, status: null, out: [], job: 0,
-  opts: { pack: "no", mode: "strong", effect: "none", text: "" } };
+// tapes: { id, path, name, r (result), err, names, out, cheats, dirty, doing }
+const state = { lang: "de", tapes: [], cur: 0, round: 0, nextId: 1, working: false, saving: false, status: null,
+  opts: { pack: "no", mode: "strong", effect: "none", text: "", cheats: "no" } };
 try { state.lang = localStorage.getItem("tap2prg.lang") || "de"; } catch (e) { /* no storage */ }
 try { Object.assign(state.opts, JSON.parse(localStorage.getItem("tap2prg.opts") || "{}")); } catch (e) { /* no storage */ }
 
@@ -56,38 +57,111 @@ function applyLang() {
   $("btn-lang").textContent = state.lang === "de" ? "EN" : "DE";
   document.querySelectorAll("[data-i18n]").forEach((e) => { e.textContent = t(e.dataset.i18n); });
   showOptions();
-  if (state.tape) show();
+  show();
   if (state.status) status(state.status.key, state.status.vars, state.status.cls);
 }
 
-// ------------------------------------------------------------------ tape
-async function open(path) {
-  if (state.busy) return;
-  if (!/\.tap$/i.test(path)) { status("not_tap", null, "err"); return; }
-  state.busy = true;
-  state.tape = null;
-  $("btn-open").disabled = true;
-  ["tape", "options", "programs", "file-info"].forEach((i) => $(i).classList.add("hidden"));
-  $("bar").style.width = "0";
-  $("busy").classList.remove("hidden");
-  status("busy");
-  try {
-    const r = await invoke("open_tap", { path });
-    state.tape = r;
-    state.names = r.programs.map((p) => p.file);
-    state.out = [];
-    show();
-    const good = usable().length;
-    if (good) await render();
-    if (!r.programs.length) status("none", null, "err");
-    else if (!good) status("failed_all", null, "err");
-    else status("done", { n: good }, "ok");
-  } catch (e) {
-    status("raw", e, "err");
+// ------------------------------------------------------------------ tapes
+const cur = () => state.tapes[state.cur];
+
+/** programs that can be saved, without backup copies */
+function usable(tape) {
+  if (!tape || !tape.r) return [];
+  return tape.r.programs.map((p, i) => [p, i])
+    .filter(([p, i]) => p.size > 0 && p.copy_of === null && (!tape.out[i] || tape.out[i].size > 0));
+}
+
+/** programs whose cheats are still unknown */
+function toSearch(tape) {
+  if (state.opts.cheats !== "yes" || !tape.r) return [];
+  return usable(tape).filter(([p, i]) => p.status !== "raw" && !tape.cheats[i]).map(([, i]) => i);
+}
+
+const ready = (tape) => tape.err || (tape.r && !tape.dirty && !toSearch(tape).length);
+const finished = () => state.tapes.every(ready);
+
+/** new files or folders */
+async function open(paths) {
+  if (state.saving || !paths || !paths.length) return;
+  let files;
+  try { files = await invoke("find_tapes", { paths }); } catch (e) { status("raw", e, "err"); return; }
+  if (!files.length) { status("not_tap", null, "err"); return; }
+  state.round++;
+  await invoke("clear");
+  state.tapes = files.map((f) => ({ id: state.nextId++, path: f.path, name: f.name, names: [], out: [], cheats: [], dirty: true }));
+  state.cur = 0;
+  show();
+  work();
+}
+
+/** the next thing to do; the visible tape comes first */
+function next() {
+  const list = [cur(), ...state.tapes].filter(Boolean);
+  for (const tape of list) {
+    if (tape.err) continue;
+    if (!tape.r) return () => load(tape);
+    if (tape.dirty && !textError() && (tape === cur() || !toSearch(tape).length)) return () => render(tape);
+    const i = toSearch(tape)[0];
+    if (i !== undefined) return () => search(tape, i);
   }
-  state.busy = false;
-  $("btn-open").disabled = false;
+  return null;
+}
+
+async function work() {
+  if (state.working) return;
+  state.working = true;
+  let job;
+  while ((job = next())) {
+    const round = state.round;
+    progress(0);
+    await job();
+    if (round === state.round) show();
+  }
+  state.working = false;
   $("busy").classList.add("hidden");
+  summary();
+  show();
+}
+
+function summary() {
+  if (!state.tapes.length || textError()) return;
+  const n = state.tapes.reduce((a, x) => a + usable(x).length, 0);
+  if (state.tapes.length > 1) { status("all_done", { a: state.tapes.length, n }, n ? "ok" : "err"); return; }
+  const x = cur();
+  if (x.err) status("raw", x.err, "err");
+  else if (!x.r.programs.length) status("none", null, "err");
+  else if (!n) status("failed_all", null, "err");
+  else status("done", { n }, "ok");
+}
+
+function progress(x) { $("bar").style.width = Math.round(x * 100) + "%"; }
+
+function busy(tape, what, key, vars) {
+  tape.doing = what;
+  $("busy-text").textContent = t(key, vars);
+  $("busy").classList.remove("hidden");
+  if (state.tapes.length > 1) status("working_n", { a: state.tapes.filter(ready).length + 1, b: state.tapes.length });
+  else status(what === "work" ? "busy" : "t_cheat");
+  showList();
+}
+
+async function load(tape) {
+  busy(tape, "work", "busy");
+  try {
+    const r = await invoke("open_tap", { id: tape.id, path: tape.path });
+    tape.r = r;
+    tape.names = r.programs.map((p) => p.file);
+  } catch (e) { tape.err = String(e); }
+  tape.doing = null;
+}
+
+async function search(tape, i) {
+  busy(tape, "cheat", "busy_cheat", { n: tape.names[i] });
+  let list = [];
+  try { list = await invoke("find_cheats", { id: tape.id, index: i }); } catch (e) { status("raw", e, "err"); }
+  tape.cheats[i] = list.map((c) => ({ ...c, on: c.score >= 60 && (c.kind === "lives" || c.kind === "collision"), label: null }));
+  tape.dirty = true;
+  tape.doing = null;
 }
 
 // ------------------------------------------------------------------ packer
@@ -102,13 +176,16 @@ function textError() {
 }
 
 /** the packer is used: wanted, or needed because it does not fit otherwise */
-const packs = () => state.opts.pack === "yes" || state.out.some((o) => o.packed);
+const packs = () => state.opts.pack === "yes" || state.tapes.some((x) => x.out.some((o) => o.packed));
+
+const CHOICES = ["pack", "mode", "effect", "cheats"];
 
 function showOptions() {
-  for (const id of ["pack", "mode", "effect"]) {
+  for (const id of CHOICES) {
     $(id).querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === state.opts[id]));
   }
   $("pack-hint").textContent = t("pack_" + state.opts.pack);
+  $("cheats-hint").textContent = t("cheats_" + state.opts.cheats);
   $("mode-hint").textContent = t("mode_" + state.opts.mode + "_hint");
   if ($("text").value !== state.opts.text) $("text").value = state.opts.text;
   $("text").placeholder = t("text_placeholder");
@@ -119,55 +196,105 @@ function showOptions() {
   $("pack-opts").classList.toggle("hidden", !packs());
 }
 
-/** build the PRGs with the current settings; only the newest job counts */
-async function render() {
-  if (!state.tape) return;
-  const job = ++state.job;
+const label = (c) => c.label ?? t("c_" + c.kind, { a: hex4(c.addr) });
+
+function menuOf(tape, i) {
+  if (state.opts.cheats !== "yes") return null;
+  const items = (tape.cheats[i] || []).filter((c) => c.on).map((c) => [label(c), c.patches]);
+  return items.length ? { title: tape.names[i], items } : null;
+}
+
+/** build the PRGs of one tape with the current settings */
+async function render(tape) {
   const o = state.opts;
-  if (textError()) { state.ready = false; buttons(); return; }
-  state.ready = false;
-  buttons();
+  tape.dirty = false;
+  if (!usable(tape).length) return;
   try {
-    const out = await invoke("render", { args: { pack: o.pack === "yes", mode: o.mode, effect: o.effect, text: o.text.trimEnd() } });
-    if (job !== state.job) return;
-    state.out = out;
-    state.ready = true;
-    showOptions();
-    show();
-  } catch (e) {
-    if (job === state.job) status("raw", e, "err");
-  }
+    tape.out = await invoke("render", { id: tape.id, args: {
+      pack: o.pack === "yes", mode: o.mode, effect: o.effect, text: o.text.trimEnd(),
+      german: state.lang === "de", menus: tape.r.programs.map((p, i) => menuOf(tape, i)),
+    } });
+  } catch (e) { status("raw", e, "err"); }
+  showOptions();
 }
 
 let timer = 0;
-function changed(delay) {
+/** settings changed: all tapes, or one program changed: only this tape */
+function changed(delay, only) {
   try { localStorage.setItem("tap2prg.opts", JSON.stringify(state.opts)); } catch (e) { /* no storage */ }
+  for (const x of only ? [only] : state.tapes) x.dirty = true;
   showOptions();
-  state.job++;
-  state.ready = false;
   buttons();
   clearTimeout(timer);
-  timer = setTimeout(render, delay);
+  timer = setTimeout(work, delay);
 }
 
 /** saving is only possible when the PRGs match the settings */
 function buttons() {
-  document.querySelectorAll("#btn-all, #list button").forEach((b) => { b.disabled = !state.ready; });
+  const c = cur();
+  document.querySelectorAll("#list button.save").forEach((b) => { b.disabled = !c || c.dirty || state.saving || !!textError(); });
+  $("btn-all").disabled = !finished() || state.saving || !!textError();
+  $("btn-open").disabled = $("btn-folder").disabled = state.saving;
 }
 
-/** programs that can be saved, without backup copies */
-function usable() {
-  return state.tape.programs.map((p, i) => [p, i]).filter(([p, i]) => p.size > 0 && p.copy_of === null && (!state.out[i] || state.out[i].size > 0));
+// ------------------------------------------------------------------ view
+function showList() {
+  const many = state.tapes.length > 1;
+  $("tapes").classList.toggle("hidden", !many);
+  if (!many) return;
+  $("tapes-count").textContent = t("tapes_count", { a: state.tapes.filter(ready).length, b: state.tapes.length });
+  const box = $("tape-list");
+  const top = box.scrollTop;
+  box.replaceChildren(...state.tapes.map((x, k) => {
+    const row = el("div", "tape-row" + (k === state.cur ? " on" : ""));
+    const n = usable(x).length;
+    const good = x.r && n > 0;
+    let what;
+    if (x.doing) what = t("t_" + x.doing);
+    else if (x.err || (x.r && !n)) what = t("t_failed");
+    else if (!x.r) what = t("t_wait");
+    else {
+      what = t("t_programs", { n });
+      const c = x.cheats.reduce((a, l) => a + (l || []).filter((y) => y.on).length, 0);
+      if (state.opts.cheats === "yes") what += toSearch(x).length ? " · " + t("t_wait") : " · " + t("t_cheats", { n: c });
+    }
+    const bad = x.err || (x.r && !n);
+    row.append(el("span", "st " + (bad ? "err" : ready(x) && good ? "ok" : ""), bad ? "✗" : x.doing ? "▶" : ready(x) ? "✓" : "·"),
+      el("span", "name", x.name), el("span", "what", what));
+    row.addEventListener("click", () => { state.cur = k; show(); });
+    return row;
+  }));
+  box.scrollTop = top;
 }
 
+/** build the view again without moving the scroll position */
 function show() {
-  const r = state.tape;
+  const main = document.querySelector("main");
+  const top = main.scrollTop;
+  build();
+  main.scrollTop = top;
+}
+
+function build() {
+  showList();
+  const tape = cur();
+  const r = tape && tape.r;
   const info = $("file-info");
-  info.replaceChildren(el("div", "name", r.name));
-  for (const [k, v] of [["f_length", clock(r.seconds)], ["f_size", num(r.size) + " " + t("bytes")], ["f_pulses", num(r.pulses)], ["f_version", r.version]]) {
-    info.append(el("div", "k", t(k)), el("div", "", v));
+  info.classList.toggle("hidden", !tape);
+  $("drop").classList.toggle("compact", !!tape);
+  if (tape) {
+    info.replaceChildren(el("div", "name", tape.name));
+    if (r) {
+      for (const [k, v] of [["f_length", clock(r.seconds)], ["f_size", num(r.size) + " " + t("bytes")], ["f_pulses", num(r.pulses)], ["f_version", r.version]]) {
+        info.append(el("div", "k", t(k)), el("div", "", v));
+      }
+    }
+    if (tape.err) info.append(el("div", "note", msg(tape.err)));
   }
-  info.classList.remove("hidden");
+  $("tape").classList.toggle("hidden", !r);
+  $("programs").classList.toggle("hidden", !r);
+  $("options").classList.toggle("hidden", !state.tapes.length);
+  if (!r) { buttons(); return; }
 
   const map = $("map");
   map.replaceChildren();
@@ -179,19 +306,33 @@ function show() {
   for (const s of r.segments) if (s.kind !== "pause") put(el("div", "seg " + s.kind), s.t0, s.t1);
   r.programs.forEach((p, i) => put(el("div", "prog" + (p.copy_of !== null ? " copy" : p.size ? "" : " failed"), i + 1), p.t0, p.t1));
   $("tape-end").textContent = clock(r.seconds);
-  $("tape").classList.remove("hidden");
 
+  // keep the cursor when the list is built again while typing
+  const act = document.activeElement;
+  const keep = act && act.dataset && act.dataset.k && $("list").contains(act) ? [act.dataset.k, act.value, act.selectionStart, act.selectionEnd] : null;
   const list = $("list");
   list.replaceChildren();
-  r.programs.forEach((p, i) => list.append(card(p, i)));
+  r.programs.forEach((p, i) => list.append(card(tape, p, i)));
+  if (keep) {
+    const e = list.querySelector(`[data-k="${keep[0]}"]`);
+    if (e) { e.value = keep[1]; e.focus(); e.setSelectionRange(keep[2], keep[3]); }
+  }
   if (!r.programs.length) list.append(el("div", "empty", t("none_hint")));
-  $("options").classList.toggle("hidden", !r.programs.some((p) => p.size));
-  $("btn-all").classList.toggle("hidden", usable().length < 2);
-  $("programs").classList.remove("hidden");
+  $("btn-all").classList.toggle("hidden", state.tapes.length < 2 && usable(tape).length < 2);
   buttons();
 }
 
-function card(p, i) {
+function textInput(cls, key, value, max, change) {
+  const e = el("input", cls);
+  e.dataset.k = key;
+  e.value = value;
+  e.maxLength = max;
+  e.spellcheck = false;
+  if (change) e.addEventListener("input", () => change(e.value));
+  return e;
+}
+
+function card(tape, p, i) {
   const c = el("div", "card");
   c.append(el("div", "no", i + 1));
   const body = el("div", "body");
@@ -201,21 +342,18 @@ function card(p, i) {
     body.append(el("div", "", t("copy", { n: p.copy_of + 1 })));
     return c;
   }
+  const o = tape.out[i];
   const row = el("div", "row");
   if (p.size) {
-    const input = el("input");
-    input.value = state.names[i];
-    input.maxLength = 60;
-    input.spellcheck = false;
-    input.addEventListener("input", () => { state.names[i] = input.value; });
-    row.append(input, el("span", "", ".prg"));
+    row.append(textInput("", `n${tape.id}-${i}`, tape.names[i], 60, (v) => {
+      tape.names[i] = v;
+      if (menuOf(tape, i)) changed(600, tape); // the name is the title of the menu
+    }), el("span", "", ".prg"));
   } else {
     row.append(el("b", "", p.name || "?"));
   }
-  const packed = state.out[i] && state.out[i].packed;
-  const st = p.status === "plain" && packed ? "built" : p.status;
+  const st = p.status === "plain" && o && (o.packed || menuOf(tape, i)) ? "built" : p.status;
   row.append(el("span", "badge " + st, t("st_" + st)));
-  const o = state.out[i];
   if (o && o.size) row.append(el("span", "badge" + (o.packed ? " info" : ""), t(o.packed ? "packed" : "unpacked")));
   body.append(row);
   const facts = [t("ld_" + p.loader), clock(p.t0) + "–" + clock(p.t1)];
@@ -231,26 +369,104 @@ function card(p, i) {
     const soft = ["mustpack", "packstart", "usestrong", "usefast"];
     o.notes.forEach((n) => body.append(soft.includes(n) ? el("div", "note info", "ⓘ " + note(n)) : el("div", "note", "⚠ " + note(n))));
   }
-  if (p.size && (!o || o.size)) {
-    const b = el("button", "primary", t("save"));
-    b.addEventListener("click", () => save(i));
+  if (p.size && state.opts.cheats === "yes") body.append(cheatBox(tape, p, i));
+  if (p.size) {
+    const b = el("button", "primary save", t("save"));
+    b.addEventListener("click", () => save(tape, i));
     c.append(b);
   }
   return c;
 }
 
-async function save(i) {
+// ------------------------------------------------------------------ cheats
+const number = (s) => {
+  s = s.trim();
+  if (/^\$[0-9a-f]{1,4}$/i.test(s)) return parseInt(s.slice(1), 16);
+  return /^\d{1,5}$/.test(s) ? parseInt(s, 10) : NaN;
+};
+
+/** "POKE 3488,165:POKE 3489,0" -> [[3488,165],[3489,0]] or null */
+function parsePoke(text) {
+  const out = [];
+  for (const part of text.split(":")) {
+    const p = part.replace(/^\s*poke\s*/i, "").split(",");
+    if (p.length !== 2) return null;
+    const [a, v] = p.map(number);
+    if (!(a >= 2 && a <= 0xffff && v >= 0 && v <= 255)) return null;
+    out.push([a, v]);
+  }
+  return out;
+}
+
+function cheatBox(tape, p, i) {
+  const box = el("div", "cheats");
+  if (p.status === "raw") { box.append(el("div", "note info", t("c_raw"))); return box; }
+  const list = tape.cheats[i];
+  if (!list) { box.append(el("div", "note info", tape.doing === "cheat" ? t("t_cheat") : t("c_wait"))); return box; }
+  if (!list.length) box.append(el("div", "note info", t("c_none")));
+  list.forEach((c, k) => {
+    const line = el("div", "line");
+    const on = el("input");
+    on.type = "checkbox";
+    on.checked = c.on;
+    on.addEventListener("change", () => {
+      if (on.checked && list.filter((x) => x.on).length >= 9) { on.checked = false; status("c_max", null, "err"); return; }
+      c.on = on.checked;
+      changed(0, tape);
+    });
+    line.append(on, textInput("label", `c${tape.id}-${i}-${k}`, label(c), 26, (v) => { c.label = v; changed(600, tape); }));
+    if (c.kind === "own") line.append(el("span", "facts", c.patches.map(([a, v]) => `${hex4(a)},${v}`).join(" : ")));
+    else if (c.kind === "collision") line.append(el("span", "facts maybe", t("c_hit")));
+    else {
+      const sure = c.kind === "lives" && c.score >= 60;
+      line.append(el("span", "facts " + (sure ? "sure" : "maybe"), t(sure ? "c_sure" : "c_maybe", { a: hex4(c.addr), s: c.start })));
+    }
+    box.append(line);
+  });
+  const line = el("div", "line");
+  const poke = textInput("poke", `p${tape.id}-${i}`, "", 80);
+  poke.placeholder = "POKE 3488,165";
+  const add = el("button", "", t("c_add"));
+  const go = () => {
+    const patches = parsePoke(poke.value);
+    if (!patches) { status("c_poke_bad", null, "err"); return; }
+    if (list.filter((x) => x.on).length >= 9) { status("c_max", null, "err"); return; }
+    list.push({ kind: "own", addr: patches[0][0], start: 0, score: 0, patches, on: true, label: "POKE " + patches[0].join(",") });
+    poke.value = "";
+    changed(0, tape);
+    show();
+  };
+  add.addEventListener("click", go);
+  poke.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  line.append(el("span", "hint", t("c_own")), poke, add, el("span", "hint", t("c_poke_hint")));
+  box.append(line);
+  return box;
+}
+
+// ------------------------------------------------------------------ save
+async function save(tape, i) {
   try {
-    const p = await invoke("save_prg", { index: i, name: state.names[i] });
+    const p = await invoke("save_prg", { id: tape.id, index: i, name: tape.names[i] });
     if (p) status("saved", { p }, "ok");
   } catch (e) { status("raw", e, "err"); }
 }
 
 async function saveAll() {
+  let dir;
+  try { dir = await invoke("pick_folder"); } catch (e) { status("raw", e, "err"); return; }
+  if (!dir) return;
+  state.saving = true;
+  buttons();
+  let n = 0;
   try {
-    const r = await invoke("save_all", { items: usable().map(([, i]) => [i, state.names[i]]) });
-    if (r) status("saved_all", { n: r[0], p: r[1] }, "ok");
+    for (const x of state.tapes) {
+      const items = usable(x).map(([, i]) => [i, x.names[i]]);
+      if (items.length) n += await invoke("save_to", { dir, id: x.id, items });
+    }
+    status("saved_all", { n, p: dir }, "ok");
   } catch (e) { status("raw", e, "err"); }
+  state.saving = false;
+  buttons();
 }
 
 // ------------------------------------------------------------------ events
@@ -264,6 +480,8 @@ $("btn-lang").addEventListener("click", () => {
   state.lang = state.lang === "de" ? "en" : "de";
   try { localStorage.setItem("tap2prg.lang", state.lang); } catch (e) { /* no storage */ }
   applyLang();
+  // the menu in the PRG has the same language
+  if (state.tapes.length && state.opts.cheats === "yes") changed(0);
 });
 $("btn-help").addEventListener("click", () => modal("help_html"));
 $("btn-info").addEventListener("click", () => modal("info_html"));
@@ -271,27 +489,26 @@ $("modal-close").addEventListener("click", closeModal);
 $("modal").addEventListener("click", (e) => { if (e.target === $("modal")) closeModal(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
 $("btn-all").addEventListener("click", saveAll);
-for (const id of ["pack", "mode", "effect"]) {
+for (const id of CHOICES) {
   $(id).addEventListener("click", (e) => {
     const v = e.target.dataset.v;
-    if (v && v !== state.opts[id]) { state.opts[id] = v; changed(0); }
+    if (v && v !== state.opts[id]) { state.opts[id] = v; changed(0); show(); }
   });
 }
 $("text").addEventListener("input", () => { state.opts.text = $("text").value; changed(400); });
 $("btn-open").addEventListener("click", async () => {
-  try {
-    const p = await invoke("pick_file");
-    if (p) open(p);
-  } catch (e) { status("raw", e, "err"); }
+  try { open(await invoke("pick_files")); } catch (e) { status("raw", e, "err"); }
+});
+$("btn-folder").addEventListener("click", async () => {
+  try { const d = await invoke("pick_folder"); if (d) open([d]); } catch (e) { status("raw", e, "err"); }
 });
 
-T.event.listen("progress", (e) => { $("bar").style.width = Math.round(e.payload * 100) + "%"; });
+T.event.listen("progress", (e) => progress(e.payload));
 T.event.listen("tauri://drag-enter", () => $("drop").classList.add("over"));
 T.event.listen("tauri://drag-leave", () => $("drop").classList.remove("over"));
 T.event.listen("tauri://drag-drop", (e) => {
   $("drop").classList.remove("over");
-  const p = e.payload.paths && e.payload.paths[0];
-  if (p) open(p);
+  open(e.payload.paths);
 });
 
 applyLang();

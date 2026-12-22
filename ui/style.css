@@ -126,6 +126,33 @@ h2 { margin: 0; font-size: 15px; color: var(--accent); }
 .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
 .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 5px; vertical-align: -2px; }
 
+.drop-inner .row { display: flex; gap: 8px; }
+.drop.compact .drop-icon { display: none; }
+main > * { flex-shrink: 0; }
+.drop.compact { padding: 8px 14px; min-height: 0; }
+.tapes { display: flex; flex-direction: column; gap: 8px; }
+.tapes .head { display: flex; justify-content: space-between; align-items: baseline; }
+#tape-list { max-height: 190px; overflow-y: auto; border: 1px solid var(--c64-light); border-radius: 6px; background: #0d0a26; }
+.tape-row { display: flex; gap: 10px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
+.tape-row:nth-child(even) { background: rgba(255, 255, 255, .03); }
+.tape-row:hover { background: rgba(134, 122, 222, .18); }
+.tape-row.on { background: var(--c64-light); color: #fff; }
+.tape-row .st { width: 16px; text-align: center; }
+.tape-row .st.ok { color: var(--ok); }
+.tape-row .st.err { color: var(--err); }
+.tape-row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); }
+.tape-row .what { color: var(--muted); }
+.tape-row.on .what { color: #fff; }
+
+.cheats { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
+.cheats .line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cheats input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--ok); }
+.cheats input.label { width: 270px; font-size: 13px; padding: 3px 7px; text-transform: uppercase; }
+.cheats input.poke { width: 170px; font-size: 13px; padding: 3px 7px; }
+.cheats button { padding: 3px 12px; font-size: 13px; }
+.cheats .facts.sure { color: var(--ok); }
+.cheats .facts.maybe { color: var(--warn); }
+
 .options, #pack-opts { display: flex; flex-direction: column; gap: 8px; }
 .opt-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .opt-row > label:first-child { width: 170px; color: var(--muted); }
