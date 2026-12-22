@@ -1,0 +1,338 @@
+//! Looks at the whole tape and turns every program into a PRG.
+
+use crate::freeze::{self, Built, Entry};
+use crate::machine::{Halt, Machine, PAL_HZ};
+use crate::rom;
+use crate::tap::{self, Block, Tap, PAUSE};
+use crate::turbo;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// original file, 1:1 from tape
+    Plain,
+    /// loader was executed, memory was packed into one PRG
+    Built,
+    /// block saved as it is, start address unknown
+    Raw,
+    Failed,
+}
+
+pub struct Program {
+    pub name: String,
+    pub status: Status,
+    /// "kernal", "turbo", "turbotape"
+    pub loader: &'static str,
+    pub first_pulse: usize,
+    pub last_pulse: usize,
+    pub t0: f64,
+    pub t1: f64,
+    pub prg: Vec<u8>,
+    pub load: u16,
+    pub end: u32,
+    /// start address (None: RUN)
+    pub entry: Option<u16>,
+    /// memory areas of the program
+    pub areas: Vec<(u32, u32)>,
+    pub parts: usize,
+    /// checksum of KERNAL blocks ok
+    pub ok: bool,
+    /// index of an identical earlier program
+    pub copy_of: Option<usize>,
+    pub notes: Vec<String>,
+}
+
+pub struct Segment {
+    pub t0: f64,
+    pub t1: f64,
+    /// "kernal", "turbo", "pause"
+    pub kind: &'static str,
+}
+
+pub struct TapeInfo {
+    pub version: u8,
+    pub pulses: usize,
+    pub seconds: f64,
+    pub segments: Vec<Segment>,
+    /// pulse lengths in 8 cycle steps
+    pub histogram: Vec<u32>,
+    pub programs: Vec<Program>,
+}
+
+fn sec(t: u64) -> f64 {
+    t as f64 / PAL_HZ as f64
+}
+
+pub fn analyze(file: &[u8], progress: &mut dyn FnMut(f64)) -> Result<TapeInfo, String> {
+    let tap = Tap::parse(file)?;
+    let blocks = tap::kernal_blocks(&tap.pulses);
+    let n = tap.pulses.len();
+    let mut programs: Vec<Program> = Vec::new();
+    let mut pos = 0;
+    while let Some(h) = blocks.iter().find(|b| b.start >= pos && b.header().map_or(false, |h| h.kind == 1 || h.kind == 3)) {
+        progress(h.start as f64 / n as f64);
+        for t in turbo::find(&tap.pulses, pos, h.start) {
+            programs.push(turbo_file(&tap, t));
+        }
+        let p = convert(&tap, &blocks, h, &mut |x| progress(x));
+        pos = p.last_pulse.max(h.end);
+        programs.push(p);
+    }
+    for t in turbo::find(&tap.pulses, pos, n) {
+        programs.push(turbo_file(&tap, t));
+    }
+    for i in 1..programs.len() {
+        if programs[i].status != Status::Failed {
+            programs[i].copy_of = (0..i).find(|&j| programs[j].copy_of.is_none() && programs[j].prg == programs[i].prg);
+        }
+    }
+    // an empty name on the tape gets a useful one
+    let mut histogram = vec![0u32; 128];
+    for p in &tap.pulses {
+        histogram[(*p / 8).min(127) as usize] += (*p < 1016) as u32;
+    }
+    Ok(TapeInfo { version: tap.version, pulses: n, seconds: sec(tap.time[n]), segments: segments(&tap, &blocks), histogram, programs })
+}
+
+fn segments(tap: &Tap, blocks: &[Block]) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut a = 0;
+    for i in 0..=tap.pulses.len() {
+        if i == tap.pulses.len() || tap.pulses[i] > PAUSE {
+            if i - a > 100 {
+                let kernal = blocks.iter().any(|b| b.start < i && b.end > a);
+                out.push(Segment { t0: sec(tap.time[a]), t1: sec(tap.time[i]), kind: if kernal { "kernal" } else { "turbo" } });
+            }
+            if i < tap.pulses.len() && tap.pulses[i] > 200_000 {
+                out.push(Segment { t0: sec(tap.time[i]), t1: sec(tap.time[i + 1]), kind: "pause" });
+            }
+            a = i + 1;
+        }
+    }
+    out
+}
+
+fn turbo_file(tap: &Tap, t: turbo::TurboFile) -> Program {
+    let mut prg = t.start.to_le_bytes().to_vec();
+    prg.extend(&t.data);
+    let end = t.start as u32 + t.data.len() as u32;
+    Program {
+        name: tap::petscii(&t.name),
+        status: if t.start == 0x0801 { Status::Plain } else { Status::Raw },
+        loader: "turbotape",
+        first_pulse: t.start_pulse,
+        last_pulse: t.end_pulse,
+        t0: sec(tap.time[t.start_pulse]),
+        t1: sec(tap.time[t.end_pulse]),
+        prg,
+        load: t.start,
+        end,
+        entry: None,
+        areas: vec![(t.start as u32, end)],
+        parts: 1,
+        ok: t.ok,
+        copy_of: None,
+        notes: if t.ok { vec![] } else { vec!["checksum".into()] },
+    }
+}
+
+/// Emulated time without tape activity after which loading is finished.
+const IDLE: u64 = 14 * PAL_HZ;
+const MAX_TIME: u64 = 45 * 60 * PAL_HZ;
+
+fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f64)) -> Program {
+    let hd = head.header().unwrap();
+    let total = tap.pulses.len() as f64;
+    let begin = head.start;
+
+    // ---- pass 1: let the loader run until the tape is not used any more
+    let mut m = Machine::new(tap, blocks, begin);
+    rom::start(&mut m);
+    let mut n = 0u32;
+    while m.halt.is_none() {
+        m.step();
+        n = n.wrapping_add(1);
+        if n & 0xfff == 0 {
+            let idle = m.cyc.saturating_sub(m.last_active);
+            // "press a key / fire" pages between two parts
+            m.press = idle > 5 * PAL_HZ && (idle / (PAL_HZ / 4)) & 3 == 0;
+            if idle > IDLE || m.cyc > MAX_TIME {
+                break;
+            }
+            if n & 0xfffff == 0 {
+                progress(m.pos as f64 / total);
+            }
+        }
+    }
+    let t_last = m.last_active;
+    let end_pos = m.last_active_pos;
+    let (h1, turbo_used, parts) = (m.halt.clone(), m.turbo_pulses > 0, m.loads.len());
+    let checks = m.loads.iter().all(|l| l.ok);
+    let loads = m.loads.clone();
+
+    let mut p = Program {
+        name: tap::petscii(&hd.name),
+        status: Status::Failed,
+        loader: if turbo_used { "turbo" } else { "kernal" },
+        first_pulse: begin,
+        last_pulse: end_pos.max(head.end),
+        t0: sec(tap.time[begin]),
+        t1: sec(tap.time[end_pos.max(head.end)]),
+        prg: vec![],
+        load: 0,
+        end: 0,
+        entry: None,
+        areas: vec![],
+        parts,
+        ok: checks,
+        copy_of: None,
+        notes: vec![],
+    };
+    if !checks {
+        p.notes.push("checksum".into());
+    }
+    if parts == 0 {
+        p.notes.push("nodata".into());
+        return p;
+    }
+
+    // ---- pass 2: same run again, stop at the first new code after loading
+    let mut m = Machine::new(tap, blocks, begin);
+    rom::start(&mut m);
+    let mut n = 0u32;
+    while m.halt.is_none() && m.cyc < t_last {
+        m.step();
+        n = n.wrapping_add(1);
+        if n & 0xfff == 0 {
+            let idle = m.cyc.saturating_sub(m.last_active);
+            m.press = idle > 5 * PAL_HZ && (idle / (PAL_HZ / 4)) & 3 == 0;
+        }
+    }
+    m.press = false;
+    m.ran_epoch = false;
+    let ran = std::mem::take(&mut m.ran);
+    m.ran = ran.clone();
+    let plain = |m: &Machine| -> Option<(u16, u16)> {
+        let mut l = m.loads.last()?.clone();
+        let a = freeze::areas(m, 0x0400);
+        if turbo_used {
+            // file from a turbo loader that is started with RUN
+            l.start = 0x0801;
+            l.end = m.peek16(0x2d);
+        }
+        (a.len() == 1 && a[0].0 == 0x0801 && l.start == 0x0801 && a[0].1 <= l.end as u32).then_some((l.start, l.end))
+    };
+    let mut plain_file = if turbo_used { None } else { plain(&m) };
+    let mut checked = false;
+    // (machine at the start of the program, kind, low memory still needed)
+    let mut found: Option<(Machine, Entry, bool)> = None;
+    let mut limit = m.cyc + 8 * PAL_HZ;
+    let mut jumped = m.jumped;
+    let mut watching = false;
+    let mut from = m.r.pc;
+    let mut weak_start = true;
+    while plain_file.is_none() && m.cyc < limit {
+        let from_basic = m.run_event.map_or(false, |r| r.0 >= t_last);
+        if let Some(h) = &m.halt {
+            if found.is_none() && matches!(h, Halt::BasicProgram | Halt::Ready) && from_basic {
+                found = Some((m.clone(), Entry::Basic, false));
+            }
+            break;
+        }
+        if from_basic && !checked {
+            checked = true;
+            plain_file = plain(&m);
+            continue;
+        }
+        let pc = m.r.pc;
+        // the loader (below $0400) is still working: the last start was only
+        // a subroutine
+        if found.as_ref().map_or(false, |f| !f.2) && (2..0x0400).contains(&pc) && !m.fresh[pc as usize] {
+            watching = false;
+            if let Some(f) = &mut found {
+                f.2 = true;
+            }
+            limit = limit.max(m.cyc + 8 * PAL_HZ);
+        }
+        if !watching && (jumped || m.jumped || from_basic) && !ran[pc as usize] && pc >= 0x0400 && !m.rom_at(pc) && m.wrote[pc as usize] != 0 {
+            let keep = found.as_ref().map_or(0, |f| f.0.cyc);
+            // a later start only counts when the loader itself jumps there
+            let near_ran = |pc: u16| (pc.saturating_sub(128)..pc.saturating_add(16)).any(|a| ran[a as usize]);
+            let by_loader = if from < 0x0400 { !m.fresh[from as usize] } else { near_ran(from) };
+            if found.is_none() || (by_loader && m.cyc - keep < 8 * PAL_HZ) {
+                // right next to code of the loader: only the second choice
+                let near = near_ran(pc);
+                if !near || found.is_none() {
+                    found = Some((m.clone(), Entry::Jump, false));
+                }
+                if !near {
+                    watching = true;
+                    limit = m.cyc + 4 * PAL_HZ;
+                }
+                if !near || weak_start {
+                    m.fresh.fill(false);
+                    weak_start = false;
+                }
+            }
+        }
+        jumped = false;
+        from = m.r.pc;
+        m.step();
+    }
+
+    if let Some((s, e)) = plain_file {
+        p.status = Status::Plain;
+        p.prg = s.to_le_bytes().to_vec();
+        p.prg.extend(&m.ram[s as usize..e as usize]);
+        // the program may already have changed itself: use the bytes from tape
+        if let Some(l) = loads.last().filter(|l| !turbo_used && l.start == s) {
+            p.prg.truncate(2);
+            p.prg.extend(&blocks[l.data].data);
+            p.prg.truncate(2 + (e - s) as usize);
+        }
+        p.load = s;
+        p.end = e as u32;
+        p.areas = vec![(s as u32, e as u32)];
+        return p;
+    }
+
+    // machine code block without any start: save the block itself
+    if found.is_none() && !turbo_used && h1 == Some(Halt::Ready) {
+        let l = loads.last().unwrap();
+        p.status = Status::Raw;
+        p.prg = l.start.to_le_bytes().to_vec();
+        p.prg.extend(&blocks[l.data].data);
+        p.load = l.start;
+        p.end = l.end as u32;
+        p.areas = vec![(l.start as u32, l.end as u32)];
+        p.notes.push("nostart".into());
+        return p;
+    }
+    let (start, entry, low) = match found {
+        Some(f) => f,
+        None => {
+            if !turbo_used || m.halt.is_some() {
+                p.notes.push(match &m.halt {
+                    Some(Halt::Jam(a)) => format!("jam:{:04X}", a),
+                    Some(Halt::TapeEnd) => "tapeend".into(),
+                    _ => "nostart".into(),
+                });
+                return p;
+            }
+            p.notes.push("guess".into());
+            (m, Entry::Jump, true)
+        }
+    };
+    match freeze::build(&start, entry, low) {
+        Ok(Built { prg, areas, entry, notes }) => {
+            p.status = Status::Built;
+            p.load = 0x0801;
+            p.end = 0x0801 + prg.len() as u32 - 2;
+            p.prg = prg;
+            p.areas = areas;
+            p.entry = entry;
+            p.notes.extend(notes);
+        }
+        Err(e) => p.notes.push(format!("error:{}", e)),
+    }
+    p
+}

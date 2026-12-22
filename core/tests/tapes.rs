@@ -1,0 +1,308 @@
+//! Tests with home-made tapes (no commercial software in this repository).
+
+use c64pack_core::asm;
+use tap2prg_core::machine::Machine;
+use tap2prg_core::tap::{self, Tap};
+use tap2prg_core::{analyze, Status};
+
+const S: u8 = 0x30;
+const M: u8 = 0x42;
+const L: u8 = 0x56;
+
+#[derive(Default)]
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn pause(&mut self, cycles: u32) {
+        self.0.push(0);
+        self.0.extend(&cycles.to_le_bytes()[..3]);
+    }
+    fn kernal_byte(&mut self, b: u8) {
+        self.0.extend([L, M]);
+        let mut par = 1;
+        for k in 0..8 {
+            let bit = b >> k & 1;
+            par ^= bit;
+            self.0.extend(if bit == 1 { [M, S] } else { [S, M] });
+        }
+        self.0.extend(if par == 1 { [M, S] } else { [S, M] });
+    }
+    /// One KERNAL block with repeat. `damage`: byte that is broken in the
+    /// first copy.
+    fn block(&mut self, d: &[u8], leader: usize, damage: Option<usize>) {
+        let sum = d.iter().fold(0, |a, b| a ^ b);
+        for rep in 0..2u8 {
+            self.0.extend(std::iter::repeat(S).take(if rep == 0 { leader } else { 79 }));
+            for k in 0..9 {
+                self.kernal_byte((if rep == 0 { 0x89 } else { 0x09 }) - k);
+            }
+            for (i, b) in d.iter().enumerate() {
+                let at = self.0.len();
+                self.kernal_byte(*b);
+                if rep == 0 && damage == Some(i) {
+                    self.0[at + 6] = S;
+                    self.0[at + 7] = S;
+                }
+            }
+            self.kernal_byte(sum);
+            self.0.extend([L, S]);
+        }
+        self.0.extend(std::iter::repeat(S).take(78));
+    }
+    fn header(&mut self, kind: u8, s: u16, e: u16, name: &str, rest: &[u8]) {
+        let mut h = vec![0x20; 192];
+        h[0] = kind;
+        h[1..3].copy_from_slice(&s.to_le_bytes());
+        h[3..5].copy_from_slice(&e.to_le_bytes());
+        h[5..5 + name.len()].copy_from_slice(name.as_bytes());
+        h[21..21 + rest.len()].copy_from_slice(rest);
+        self.block(&h, 2000, None);
+        self.pause(300_000);
+    }
+    fn file(&mut self, kind: u8, s: u16, name: &str, d: &[u8], damage: Option<usize>) {
+        self.header(kind, s, s + d.len() as u16, name, &[]);
+        self.block(d, 1500, damage);
+        self.pause(1_000_000);
+    }
+    /// Turbo bytes: short = 0, long = 1, highest bit first.
+    fn turbo(&mut self, d: &[u8]) {
+        for b in d {
+            for k in (0..8).rev() {
+                self.0.push(if b >> k & 1 == 1 { 0x28 } else { 0x1a });
+            }
+        }
+    }
+    fn tap(&self) -> Vec<u8> {
+        let mut t = b"C64-TAPE-RAW\x01\0\0\0".to_vec();
+        t.extend((self.0.len() as u32).to_le_bytes());
+        t.extend(&self.0);
+        t
+    }
+}
+
+fn noise(n: usize, mut r: u32) -> Vec<u8> {
+    (0..n)
+        .map(|i| {
+            r = r.wrapping_mul(1103515245).wrapping_add(12345);
+            if i % 5 < 3 { (r >> 16) as u8 } else { (i / 256) as u8 }
+        })
+        .collect()
+}
+
+fn sys_program(n: usize) -> Vec<u8> {
+    let mut d = vec![0x0b, 0x08, 0x0a, 0, 0x9e, b'2', b'0', b'6', b'1', 0, 0, 0, 0xee, 0x20, 0xd0, 0x4c, 0x0d, 0x08];
+    d.extend(noise(n, 7));
+    d
+}
+
+#[test]
+fn kernal_file_is_copied_bit_by_bit() {
+    let d = sys_program(3000);
+    let mut w = Writer::default();
+    w.file(1, 0x0801, "MY GAME", &d, None);
+    let r = analyze(&w.tap(), &mut |_| {}).unwrap();
+    assert_eq!(r.programs.len(), 1);
+    let p = &r.programs[0];
+    assert_eq!((p.status, p.name.as_str(), p.ok), (Status::Plain, "MY GAME", true));
+    assert_eq!(p.prg[..2], [1, 8]);
+    assert_eq!(p.prg[2..], d[..]);
+}
+
+#[test]
+fn damaged_byte_comes_from_the_repeat() {
+    let d = sys_program(500);
+    let mut w = Writer::default();
+    w.file(1, 0x0801, "SCRATCH", &d, Some(100));
+    let r = analyze(&w.tap(), &mut |_| {}).unwrap();
+    assert!(r.programs[0].ok);
+    assert_eq!(r.programs[0].prg[2..], d[..]);
+}
+
+#[test]
+fn machine_code_without_autostart_and_second_copy() {
+    let d = noise(700, 3);
+    let mut w = Writer::default();
+    w.file(3, 0xc000, "TOOL", &d, None);
+    w.file(3, 0xc000, "TOOL", &d, None);
+    let r = analyze(&w.tap(), &mut |_| {}).unwrap();
+    assert_eq!(r.programs.len(), 2);
+    assert_eq!(r.programs[0].status, Status::Raw);
+    assert_eq!(r.programs[0].prg[2..], d[..]);
+    assert_eq!(r.programs[1].copy_of, Some(0));
+}
+
+#[test]
+fn turbo_tape_file_without_loader() {
+    let d = noise(900, 11);
+    let mut w = Writer::default();
+    let sync = |w: &mut Writer| {
+        w.turbo(&[2; 250]);
+        w.turbo(&[9, 8, 7, 6, 5, 4, 3, 2, 1]);
+    };
+    sync(&mut w);
+    let mut h = vec![1, 0x01, 0x08, 0x85, 0x0b, 0];
+    h.extend(b"TURBO FILE      ");
+    h.extend([0x20; 170]);
+    w.turbo(&h);
+    w.pause(400_000);
+    sync(&mut w);
+    w.turbo(&[0]);
+    w.turbo(&d);
+    w.turbo(&[d.iter().fold(0, |a, b| a ^ b)]);
+    w.pause(400_000);
+    let r = analyze(&w.tap(), &mut |_| {}).unwrap();
+    assert_eq!(r.programs.len(), 1);
+    assert_eq!((r.programs[0].name.as_str(), r.programs[0].ok), ("TURBO FILE", true));
+    assert_eq!(r.programs[0].prg[2..], d[..]);
+}
+
+/// Own small turbo loader: starts itself, loads two parts to $4000 and
+/// $E000 and jumps to $4000.
+#[test]
+fn autostart_turbo_loader_becomes_one_prg() {
+    // timer A of CIA 2: $01xx = short pulse, $00xx = long pulse
+    let mut block = vec![0u8; 0x0304 - 0x02a7];
+    let code = asm::assemble(LOADER, &|_| None).unwrap().single().unwrap().1;
+    block.fill(0xea);
+    let n = block.len();
+    block[n - 2..].copy_from_slice(&[0xa7, 0x02]);
+    let boot = asm::assemble(
+        "* = $02a7\n        lda #$00\n        sta $9d\n        lda #$01\n        tax\n        ldy #$01\n        jsr $ffba\n        lda #$00\n        jsr $ffbd\n        lda #$00\n        jsr $ffd5\n        jmp $c000\n",
+        &|_| None,
+    )
+    .unwrap()
+    .single()
+    .unwrap()
+    .1;
+    block[..boot.len()].copy_from_slice(&boot);
+
+    let mut a = noise(0x1000, 5);
+    a[..6].copy_from_slice(&[0xee, 0x20, 0xd0, 0x4c, 0x00, 0x40]);
+    let b = noise(0x0800, 9);
+    let mut w = Writer::default();
+    w.file(3, 0x02a7, "TURBOTEST", &block, None);
+    w.file(3, 0xc000, "", &code, None);
+    for d in [&a, &b] {
+        w.turbo(&[2; 300]);
+        w.turbo(&[0xaa]);
+        w.turbo(d);
+        w.turbo(&[2; 4]);
+        w.pause(200_000);
+    }
+    let r = analyze(&w.tap(), &mut |_| {}).unwrap();
+    assert_eq!(r.programs.len(), 1);
+    let p = &r.programs[0];
+    assert_eq!((p.status, p.entry), (Status::Built, Some(0x4000)), "{:?}", p.notes);
+
+    // start the finished PRG
+    let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+    let mut m = Machine::new(&t, &[], 0);
+    m.ram[0x0801..0x0801 + p.prg.len() - 2].copy_from_slice(&p.prg[2..]);
+    m.r.pc = 0x080d;
+    while m.r.pc != 0x4000 && m.halt.is_none() && m.cyc < 50_000_000 {
+        m.step();
+    }
+    assert_eq!(m.r.pc, 0x4000);
+    assert_eq!(m.ram[0x4000..0x5000], a[..]);
+    assert_eq!(m.ram[0xe000..0xe800], b[..]);
+    assert_eq!(m.vic[0x20], 6);
+}
+
+const LOADER: &str = "* = $c000
+        sei
+        lda #$05
+        sta $01
+        lda #$07
+        sta $dd04
+        lda #$02
+        sta $dd05
+        lda #$00
+        sta $fb
+        lda #$40
+        sta $fc
+        lda #$10
+        jsr part
+        lda #$e0
+        sta $fc
+        lda #$08
+        jsr part
+        lda #$37
+        sta $01
+        lda #$06
+        sta $d020
+        jmp $4000
+part
+        sta $fd
+sync
+        jsr getbit
+        rol $fe
+        lda $fe
+        cmp #$02
+        bne sync
+syn2
+        jsr byte
+        cmp #$02
+        beq syn2
+        cmp #$aa
+        bne sync
+        ldy #$00
+get
+        jsr byte
+        sta ($fb),y
+        iny
+        bne get
+        inc $fc
+        dec $fd
+        bne get
+        rts
+byte
+        lda #$01
+        sta $fe
+bl
+        jsr getbit
+        rol $fe
+        bcc bl
+        lda $fe
+        rts
+getbit
+        lda #$10
+bw
+        bit $dc0d
+        beq bw
+        lda $dd05
+        ldx #$11
+        stx $dd0e
+        eor #$01
+        lsr
+        rts
+";
+
+#[test]
+fn garbage_is_rejected() {
+    assert!(analyze(b"hello", &mut |_| {}).is_err());
+    assert!(Tap::parse(&[0; 100]).is_err());
+    assert!(tap::kernal_blocks(&[100, 200, 300]).is_empty());
+}
+
+/// Broken tapes must never crash the program.
+#[test]
+fn damaged_tapes_do_not_crash() {
+    let mut w = Writer::default();
+    w.file(1, 0x0801, "A", &sys_program(300), None);
+    w.file(3, 0x02a7, "B", &noise(0x5d, 4), None);
+    w.file(3, 0x01f0, "C", &noise(0x20, 6), None);
+    let good = w.tap();
+    let mut r = 99u32;
+    for round in 0..40 {
+        let mut t = good.clone();
+        for _ in 0..(1 << (round % 8)) {
+            r = r.wrapping_mul(1103515245).wrapping_add(12345);
+            let i = 20 + (r >> 8) as usize % (t.len() - 20);
+            t[i] = (r >> 3) as u8;
+        }
+        if round % 5 == 0 {
+            t.truncate(t.len() / 2);
+        }
+        let _ = analyze(&t, &mut |_| {});
+    }
+}

@@ -1,0 +1,147 @@
+name: Build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test core (home-made tapes, loader emulation, finished PRGs)
+        run: cargo test -p tap2prg-core -p c64pack-core --release
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            os: macOS
+            target: aarch64-apple-darwin
+            label: macOS_Apple-Silicon
+            args: --target aarch64-apple-darwin
+            rust_targets: aarch64-apple-darwin
+          - platform: macos-latest
+            os: macOS
+            target: x86_64-apple-darwin
+            label: macOS_Intel
+            args: --target x86_64-apple-darwin
+            rust_targets: x86_64-apple-darwin
+          - platform: ubuntu-22.04
+            os: Linux
+            label: Linux
+            args: ""
+            rust_targets: ""
+          - platform: windows-latest
+            os: Windows
+            label: Windows
+            args: ""
+            rust_targets: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux dependencies
+        if: matrix.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - run: npm install
+
+      - name: Build
+        uses: tauri-apps/tauri-action@v0
+        with:
+          args: ${{ matrix.args }}
+
+      - name: Name files after the operating system
+        shell: bash
+        run: |
+          set -e
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(node -p "require('./package.json').version.replace(/\.0$/, '')")"
+          fi
+          N="C64-TAP-2-PRG_${VER}"
+          mkdir -p dist
+          B=target/release/bundle
+          case "${{ matrix.os }}" in
+            Windows)
+              cp "$(ls $B/nsis/*.exe | head -1)" "dist/${N}_Windows_x64_Setup.exe"
+              cp "$(ls $B/msi/*.msi | head -1)"  "dist/${N}_Windows_x64.msi"
+              ;;
+            macOS)
+              cp "$(ls target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -1)" "dist/${N}_${{ matrix.label }}.dmg"
+              ;;
+            Linux)
+              cp "$(ls $B/appimage/*.AppImage | head -1)" "dist/${N}_Linux_x64.AppImage"
+              cp "$(ls $B/deb/*.deb | head -1)"           "dist/${N}_Linux_x64.deb"
+              cp "$(ls $B/rpm/*.rpm | head -1)"           "dist/${N}_Linux_x64.rpm"
+              # plain app: program + icon + desktop file, no installation
+              A="C64-TAP-2-PRG"
+              mkdir -p "app/$A"
+              cp target/release/c64-tap-2-prg "app/$A/c64-tap-2-prg"
+              chmod +x "app/$A/c64-tap-2-prg"
+              cp src-tauri/icons/icon.png "app/$A/c64-tap-2-prg.png"
+              printf '[Desktop Entry]\nType=Application\nName=C64-TAP-2-PRG\nComment=C64 tape images to PRG\nExec=c64-tap-2-prg\nIcon=c64-tap-2-prg\nCategories=Development;\nTerminal=false\n' > "app/$A/c64-tap-2-prg.desktop"
+              printf 'C64-TAP-2-PRG %s - Linux App\n\nStarten / Start:  ./c64-tap-2-prg\n\nBenoetigt / Requires: libwebkit2gtk-4.1 (z. B. / e.g. sudo apt install libwebkit2gtk-4.1-0)\nDone by IT-DUMMKOPFEN - MIT License\n' "$VER" > "app/$A/LIESMICH.txt"
+              tar -C app -czf "dist/${N}_Linux_x64_App.tar.gz" "$A"
+              ;;
+          esac
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: C64-TAP-2-PRG-${{ matrix.label }}
+          path: dist/*
+          retention-days: 3
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - run: ls -l dist
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: C64-TAP-2-PRG ${{ github.ref_name }}
+          files: dist/*
+          body: |
+            C64-TAP-2-PRG ${{ github.ref_name }} – macht aus C64-Tapes (TAP) startfertige PRG-Dateien / turns C64 tapes (TAP) into ready-to-run PRG files.
+
+            **Downloads**
+            - Windows: `…_Windows_x64_Setup.exe` (Installer) oder/or `…_Windows_x64.msi`
+            - macOS Apple Silicon (M1/M2/M3/M4): `…_macOS_Apple-Silicon.dmg`
+            - macOS Intel: `…_macOS_Intel.dmg`
+            - Linux: `…_Linux_x64.AppImage` (ohne Installation / no install), `…_Linux_x64_App.tar.gz` (Programm zum Entpacken / unpack and run), `…_Linux_x64.deb` (Debian/Ubuntu) oder/or `…_Linux_x64.rpm` (Fedora/openSUSE)
+
+            macOS: Die App ist nicht signiert. Nach dem Kopieren nach „Programme“ einmal im Terminal / The app is not signed. After copying it to Applications run once:
+            `xattr -cr /Applications/C64-TAP-2-PRG.app`
+
+            Done by IT-DUMMKOPFEN · MIT License

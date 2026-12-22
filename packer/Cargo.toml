@@ -1,0 +1,8 @@
+[package]
+name = "c64pack-core"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "Compression core of C64-Packer (packers, 6502 decrunchers, assembler, emulator)"
+
+[dependencies]
