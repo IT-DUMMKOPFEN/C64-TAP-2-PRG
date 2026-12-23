@@ -266,6 +266,7 @@ pub struct Machine<'a> {
     pub blocks: &'a [Block],
     pub pos: usize,
     motor: bool,
+    port_out: u8,
     /// the motor keeps turning for a moment after it was switched off
     motor_off_at: u64,
     tape_left: u64,
@@ -334,6 +335,7 @@ impl<'a> Machine<'a> {
             blocks,
             pos,
             motor: false,
+            port_out: 0x37,
             motor_off_at: u64::MAX,
             tape_left: tap.pulses.get(pos).copied().unwrap_or(0) as u64,
             tape_at: u64::MAX,
@@ -545,7 +547,9 @@ impl<'a> Machine<'a> {
     // ------------------------------------------------------------- tape
 
     fn update_motor(&mut self) {
-        let on = self.ram[0] & 0x20 != 0 && self.ram[1] & 0x20 == 0;
+        // a line switched to input keeps its last level
+        self.port_out = (self.port_out & !self.ram[0]) | (self.ram[1] & self.ram[0]);
+        let on = self.port_out & 0x20 == 0;
         if on {
             self.motor_off_at = u64::MAX;
         }
@@ -561,6 +565,9 @@ impl<'a> Machine<'a> {
         }
         self.motor = true;
         self.motor_changed(true)
+    }
+    pub fn motor_on(&self) -> bool {
+        self.motor && self.motor_off_at == u64::MAX
     }
     fn motor_stop(&mut self) {
         self.motor = false;
