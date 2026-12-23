@@ -243,6 +243,14 @@ pub struct Machine<'a> {
     pub halt: Option<Halt>,
     pub booted: bool,
     pub basic: crate::basic::Basic,
+    /// 8 KB banks of a cartridge at $8000 and the register at $DE00
+    pub cart: Option<std::sync::Arc<Vec<u8>>>,
+    cart_reg: u8,
+    /// normal memory below this address (not the CPU port)
+    fast: u16,
+    /// files on a disk: name (one character) and content; drive state
+    pub disk: Option<std::sync::Arc<Vec<(u8, Vec<u8>)>>>,
+    pub drive: (u8, usize, usize),
     /// character ROM address that was just read, and where such bytes went
     char_read: u16,
     pub chars: std::collections::BTreeMap<u16, u16>,
@@ -321,6 +329,11 @@ impl<'a> Machine<'a> {
             halt: None,
             booted: false,
             basic: Default::default(),
+            cart: None,
+            cart_reg: 0x80,
+            fast: 0xa000,
+            disk: None,
+            drive: (0, 0, 0),
             char_read: 0,
             chars: Default::default(),
             press: false,
@@ -615,7 +628,7 @@ impl<'a> Machine<'a> {
     #[inline]
     pub fn read(&mut self, a: u16) -> u8 {
         self.tick();
-        if a < 0xa000 && a > 1 {
+        if a < self.fast && a > 1 {
             return self.ram[a as usize];
         }
         self.read_slow(a)
@@ -627,6 +640,14 @@ impl<'a> Machine<'a> {
             1 => {
                 let d = self.ram[0];
                 (self.ram[1] & d) | (0x07 & !d)
+            }
+            0x8000..=0x9fff => {
+                if self.bank() & 3 == 3 && self.cart_reg < 0x80 {
+                    if let Some(c) = &self.cart {
+                        return c.get(self.cart_reg as usize * 0x2000 + (a as usize - 0x8000)).copied().unwrap_or(0xff);
+                    }
+                }
+                self.ram[a as usize]
             }
             0xd000..=0xdfff => {
                 let b = self.bank();
@@ -794,6 +815,10 @@ impl<'a> Machine<'a> {
                 let cia = if c == 0 { &mut self.cia1 } else { &mut self.cia2 };
                 cia.write(a & 15, v, now);
                 self.next_event = 0;
+            }
+            0xe00 if self.cart.is_some() => {
+                self.cart_reg = v;
+                self.fast = if v < 0x80 { 0x8000 } else { 0xa000 };
             }
             _ => {}
         }

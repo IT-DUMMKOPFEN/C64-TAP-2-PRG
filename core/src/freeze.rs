@@ -215,6 +215,13 @@ impl Snapshot {
         }
         Snapshot::new(&m)
     }
+    /// Change bytes of the program.
+    pub fn patch(&mut self, a: u16, data: &[u8]) {
+        for (i, v) in data.iter().enumerate() {
+            self.ram[a as usize + i] = *v;
+            self.wrote[a as usize + i] = W_LOAD;
+        }
+    }
     fn peek16(&self, a: u16) -> u16 {
         self.ram[a as usize] as u16 | (self.ram[a as usize + 1] as u16) << 8
     }

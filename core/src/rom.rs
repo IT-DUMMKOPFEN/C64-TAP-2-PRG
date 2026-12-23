@@ -45,6 +45,28 @@ pub fn call(m: &mut Machine, pc: u16) {
     m.cyc += 20;
     m.tick();
     match pc {
+        // ---- serial bus with one drive (only for the own disk routine)
+        0xed11 | 0xedb9 | 0xeddd | 0xedfe | 0xedc7 | 0xee13 | 0xedef if m.disk.is_some() => {
+            let a = m.r.a;
+            match pc {
+                0xedb9 => m.drive.0 = a,
+                0xeddd if m.drive.0 == 0xf0 => {
+                    let d = m.disk.clone().unwrap();
+                    m.drive.1 = d.iter().position(|f| f.0 == a).map_or(usize::MAX, |i| i);
+                    m.drive.2 = 0;
+                }
+                0xee13 => {
+                    let d = m.disk.clone().unwrap();
+                    m.r.a = d.get(m.drive.1).and_then(|f| f.1.get(m.drive.2)).copied().unwrap_or(13);
+                    m.drive.2 += 1;
+                }
+                _ => {}
+            }
+            for z in [0x90, 0x94, 0x95, 0xa3, 0xa4, 0xa5] {
+                m.ram[z] = 0x55;
+            }
+            m.rts();
+        }
         // ---- interrupts
         0xff48 => {
             m.push(m.r.a);

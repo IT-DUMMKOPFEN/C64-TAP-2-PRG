@@ -13,6 +13,8 @@ pub mod cpu;
 pub mod freeze;
 pub mod levels;
 pub mod machine;
+pub mod media;
+
 pub mod rom;
 pub mod tap;
 pub mod tiny;

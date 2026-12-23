@@ -15,6 +15,9 @@ use std::collections::BTreeMap;
 #[derive(Clone)]
 pub struct Call<'a> {
     pub entry: u16,
+    /// where the jump to the new routine has to be written: the entry, or
+    /// the place from which the game copies its loader each time
+    pub hook: u16,
     pub before: Machine<'a>,
     /// `wrote`, `vic_wrote` ... only contain what the load itself did
     pub after: Machine<'a>,
@@ -24,6 +27,8 @@ pub struct Call<'a> {
     pub fixed_sp: bool,
     pub from_pulse: usize,
     pub to_pulse: usize,
+    /// written by the game between the last load and this one
+    pub pre: Vec<u8>,
     /// only used while loading: room for the new routine
     free: Vec<bool>,
 }
@@ -61,6 +66,22 @@ fn prepare<'a>(m: &Machine<'a>, entry: u16) -> Machine<'a> {
     m.cia_wrote = [false; 2];
     m.color_wrote = false;
     m
+}
+
+/// The bytes at `entry` came with the last load, or they are a copy of such
+/// bytes. `wrote` = written by the game since then.
+fn hook(m: &Machine, entry: u16) -> Option<u16> {
+    let e = entry as usize;
+    if e > 0xffe0 {
+        return None;
+    }
+    let kept = |a: usize| m.wrote[a..a + 3].iter().all(|w| *w == 0);
+    if kept(e) {
+        return Some(entry);
+    }
+    let mut found = (0x0400..0xffe0).filter(|&a| a != e && m.ram[a..a + 24] == m.ram[e..e + 24] && kept(a));
+    let a = found.next()?;
+    found.next().is_none().then_some(a as u16)
 }
 
 /// Does a call of `entry` start the tape and read data?
@@ -183,7 +204,7 @@ fn load<'a>(state: &Machine<'a>, entry: u16, play: &[bool]) -> Option<(Call<'a>,
     }
     m.press = false;
     m.joy = 0;
-    let c = Call { entry, before: first, after: m, ret: ret_at.is_some(), fixed_sp, from_pulse: state.pos, to_pulse, free };
+    let c = Call { entry, hook: hook(state, entry)?, before: first, after: m, ret: ret_at.is_some(), fixed_sp, from_pulse: state.pos, to_pulse, pre: state.wrote.clone(), free };
     Some((c, way))
 }
 
@@ -272,7 +293,7 @@ fn natural<'a>(state: &Machine<'a>, play: &[bool]) -> Option<Call<'a>> {
     let from = m.cyc - 20 * PAL_HZ.min(m.cyc / 20);
     for (t, pc) in jumps.iter().filter(|j| j.0 >= from).take(60) {
         let (s, _, _) = run(Some(*t));
-        if s.r.pc != *pc {
+        if s.r.pc != *pc || hook(&s, *pc).is_none() {
             continue;
         }
         if let Some((c, _)) = load(&s, *pc, play) {
@@ -291,7 +312,7 @@ fn natural<'a>(state: &Machine<'a>, play: &[bool]) -> Option<Call<'a>> {
 fn search<'a>(m: &Machine<'a>, play: &[bool]) -> Option<Call<'a>> {
     let mut found: Vec<(Call, Vec<bool>, u32)> = Vec::new();
     for (e, refs) in candidates(m) {
-        if !play[e as usize] && starts_tape(m, e) {
+        if !play[e as usize] && hook(m, e).is_some() && starts_tape(m, e) {
             if let Some((c, way)) = load(m, e, play) {
                 found.push((c, way, refs));
             }
@@ -310,6 +331,7 @@ fn search<'a>(m: &Machine<'a>, play: &[bool]) -> Option<Call<'a>> {
 pub fn find<'a>(start: &Machine<'a>, progress: &mut dyn FnMut(usize)) -> Option<Levels<'a>> {
     let mut calls: Vec<Call> = Vec::new();
     let mut state = start.clone();
+    state.wrote.fill(0);
     let end = start.tap.pulses.len();
     let mut known: Vec<u16> = Vec::new();
     while calls.len() < 60 {
@@ -331,7 +353,14 @@ pub fn find<'a>(start: &Machine<'a>, progress: &mut dyn FnMut(usize)) -> Option<
                 }
             }
         }
-        let c = c.or_else(|| search(&s, &ran));
+        let mut c = c.or_else(|| search(&s, &ran));
+        for time in [4, 11] {
+            if c.is_none() {
+                // the state of the game at that moment can matter
+                (s, ran) = play(&state, time);
+                c = search(&s, &ran);
+            }
+        }
         let Some(c) = c else { break };
         if c.to_pulse <= state.pos {
             break;
@@ -344,6 +373,7 @@ pub fn find<'a>(start: &Machine<'a>, progress: &mut dyn FnMut(usize)) -> Option<
             l.free.iter_mut().zip(&ran).for_each(|(f, r)| *f &= !*r);
         }
         state = c.after.clone();
+        state.wrote.fill(0);
         if c.ret {
             // go on where the game was
             state.r = s.r;
@@ -357,10 +387,10 @@ pub fn find<'a>(start: &Machine<'a>, progress: &mut dyn FnMut(usize)) -> Option<
     let mut free = vec![true; 0x10000];
     for c in &calls {
         for a in 0..0x10000 {
-            free[a] &= c.free[a];
+            free[a] &= c.free[a] && c.pre[a] == 0;
         }
     }
-    let entries: Vec<u16> = calls.iter().map(|c| c.entry).collect();
+    let entries: Vec<u16> = calls.iter().flat_map(|c| [c.entry, c.hook]).collect();
     Some(Levels { room: ranges(&free, &calls[0].before.ram, &entries), calls })
 }
 
