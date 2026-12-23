@@ -152,13 +152,8 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn new(m: &Machine) -> Snapshot {
-        // memory that was never used does not need the power-on pattern
-        let mut ram = m.ram.clone();
-        for a in 0x0800..0x10000 {
-            if m.wrote[a] == 0 {
-                ram[a] = 0;
-            }
-        }
+        // unused bytes keep the power-on pattern, some programs read them
+        let ram = m.ram.clone();
         let mut chars: Vec<(u16, u16, u16)> = Vec::new();
         for (&a, &s) in &m.chars {
             if m.ram[a as usize] != char_byte(s) {
@@ -457,7 +452,7 @@ fn low_memory(m: &Snapshot, entry: Entry, low: bool, wipe: (usize, usize), r: &m
     }
 }
 
-fn low_var(m: &Snapshot, a: usize) -> bool {
+pub fn low_var(m: &Snapshot, a: usize) -> bool {
     m.wrote[a] != 0 && m.wrote[a] & W_LOAD == 0 && !m.ran[a]
 }
 
@@ -501,9 +496,15 @@ fn chips(m: &Snapshot, r: &mut Runs) {
             continue;
         }
         let b = 0xdc00 + k * 0x100;
-        r.add(b, c.port[0]);
+        r.0.push((b, c.port.to_vec()));
         r.0.push((b + 2, c.ddr.to_vec()));
         r.0.push((b + 4, vec![c.latch[0] as u8, (c.latch[0] >> 8) as u8, c.latch[1] as u8, (c.latch[1] >> 8) as u8]));
+        if c.tod_runs {
+            // hours first, the tenths start the clock
+            for i in (0..4).rev() {
+                r.0.push((b + 8 + i as u16, vec![c.tod[i]]));
+            }
+        }
         r.0.push((b + 13, vec![0x7f]));
         // the tape line stays off, there is no tape any more
         let mask = c.mask & if k == 0 { 0x0f } else { 0x1f };
@@ -697,7 +698,7 @@ fn go_source(m: &Snapshot, entry: Entry) -> String {
         // RUN clears the stack and returns to the address on it
         return "        lda #$37\n        sta $01\n        lda #$a7\n        pha\n        lda #$ad\n        pha\n        cli\nfr_go\n        jmp $a659\n".into();
     }
-    let nmi = if m.cia_wrote[1] && m.cia2.irq() {
+    let nmi = if m.cia_wrote[1] && m.cia2.pending() {
         // The loader left an NMI unanswered, so no other one can happen.
         // Do the same: cause one, catch it here, never read $DD0D.
         let c = &m.cia2;

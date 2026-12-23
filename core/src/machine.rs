@@ -22,10 +22,15 @@ pub struct Cia {
     pub under: [u64; 2],
     pub cr: [u8; 2],
     pub icr: u8,
+    /// the interrupt line stays active until $DxxD is read, even when the
+    /// mask is cleared in between
+    held: bool,
     pub mask: u8,
     pub port: [u8; 2],
     pub ddr: [u8; 2],
     pub tod: [u8; 4],
+    /// the clock runs after the program has set the tenths of a second
+    pub tod_runs: bool,
     /// serial port: underflows of timer A until the byte is sent
     serial: u8,
     sdr: u8,
@@ -40,15 +45,20 @@ impl Cia {
             under: [u64::MAX; 2],
             cr: [0; 2],
             icr: 0,
+            held: false,
             mask: 0,
             port: [0; 2],
             ddr: [0; 2],
             tod: [0; 4],
+            tod_runs: false,
             serial: 0,
             sdr: 0,
         }
     }
     pub fn irq(&self) -> bool {
+        self.held || self.pending()
+    }
+    pub fn pending(&self) -> bool {
         self.icr & self.mask & 0x1f != 0
     }
     fn timer(&self, t: usize, now: u64) -> u16 {
@@ -118,7 +128,10 @@ impl Cia {
                     self.val[t] = self.latch[t];
                 }
             }
-            8..=11 => self.tod[r as usize - 8] = v,
+            8..=11 => {
+                self.tod[r as usize - 8] = v;
+                self.tod_runs |= r == 8;
+            }
             12 => {
                 self.sdr = v;
                 if self.cr[0] & 0x40 != 0 {
@@ -126,6 +139,7 @@ impl Cia {
                 }
             }
             13 => {
+                self.held = self.irq();
                 if v & 0x80 != 0 {
                     self.mask |= v & 0x1f
                 } else {
@@ -164,6 +178,7 @@ impl Cia {
             13 => {
                 let v = self.icr | if self.irq() { 0x80 } else { 0 };
                 self.icr = 0;
+                self.held = false;
                 v
             }
             14 | 15 => self.cr[r as usize - 14],

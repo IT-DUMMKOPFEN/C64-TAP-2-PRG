@@ -204,26 +204,52 @@ fn operate(m: &mut Machine) -> u64 {
     idle
 }
 
-/// Play the first 40 seconds: does the program run code in $0200-$03FF that
-/// it did not put there itself?
-fn uses_loader(start: &Machine) -> bool {
+/// Play the first 40 seconds with and without what the loader left in
+/// $0200-$03FF. A difference means that the program still needs it.
+fn uses_loader(start: &Machine, snap: &Snapshot) -> bool {
+    let play = |wipe: bool| {
+        let mut m = start.clone();
+        for a in (0x0200..0x0314).chain(0x0334..0x0400) {
+            if wipe && m.wrote[a] != 0 && !freeze::low_var(snap, a) {
+                m.ram[a] = 0;
+            }
+        }
+        m.last_active = m.cyc;
+        let end = m.cyc + 40 * PAL_HZ;
+        let mut n = 0u32;
+        while m.halt.is_none() && m.cyc < end {
+            m.step();
+            n = n.wrapping_add(1);
+            if n & 0xfff == 0 {
+                operate(&mut m);
+            }
+        }
+        m
+    };
+    let (a, b) = (play(false), play(true));
+    if std::env::var("BDBG").is_ok() {eprintln!("low {:04x} {:04x} {} {} {:?}",a.r.pc,b.r.pc,a.cyc,b.cyc,(0x400..0x10000).find(|&i|a.ram[i]!=b.ram[i]));}
+    a.r.pc != b.r.pc || a.cyc != b.cyc || a.ram[0x0400..] != b.ram[0x0400..]
+}
+/// Jumps into code that the program itself has written since `start`.
+fn later_starts<'a>(start: &Machine<'a>) -> Vec<Machine<'a>> {
     let mut m = start.clone();
-    m.fresh.fill(false);
-    m.last_active = m.cyc;
-    let end = m.cyc + 40 * PAL_HZ;
-    let mut n = 0u32;
-    while m.halt.is_none() && m.cyc < end {
+    let mut old = m.ram.clone();
+    let mut v = Vec::new();
+    let end = m.cyc + 60 * PAL_HZ;
+    while m.halt.is_none() && m.cyc < end && v.len() < 8 {
+        let from = m.r.pc;
+        m.jumped = false;
         m.step();
         let pc = m.r.pc as usize;
-        if (0x0200..0x0400).contains(&pc) && !m.fresh[pc] && m.wrote[pc] != 0 {
-            return true;
-        }
-        n = n.wrapping_add(1);
-        if n & 0xfff == 0 {
-            operate(&mut m);
+        if pc >= 0x0400 && (pc < from as usize || pc > from as usize + 3) && !m.rom_at(m.r.pc) {
+            let new = (pc..(pc + 24).min(0x10000)).filter(|a| m.ram[*a] != old[*a]).count();
+            if new > 12 {
+                v.push(m.clone());
+                old = m.ram.clone();
+            }
         }
     }
-    false
+    v
 }
 const MAX_TIME: u64 = 45 * 60 * PAL_HZ;
 
@@ -455,7 +481,7 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
     let snap = Snapshot::new(&start);
     let mut low = low;
     let mut built = Err(String::new());
-    if entry == Entry::Jump && !low && uses_loader(&start) {
+    if entry == Entry::Jump && !low && uses_loader(&start, &snap) {
         // the game calls something that the loader left below $0400
         built = freeze::build(&snap, entry, true, &Options::default());
         low = built.is_ok();
@@ -463,6 +489,20 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
     if built.is_err() {
         built = freeze::build(&snap, entry, low, &Options::default());
     }
+    // Packed data is still packed here and cannot be made smaller: go on until
+    // the program has unpacked itself.
+    let mut start = start;
+    let mut entry = entry;
+    if built.is_err() && entry == Entry::Jump {
+        for m in later_starts(&start) {
+            let b = freeze::build(&Snapshot::new(&m), entry, false, &Options::default());
+            if b.is_ok() {
+                (built, start, low, entry) = (b, m, false, Entry::Jump);
+                break;
+            }
+        }
+    }
+    let snap = Snapshot::new(&start);
     match built {
         Ok(Built { prg, areas, entry: at, notes, .. }) => {
             p.status = Status::Built;
