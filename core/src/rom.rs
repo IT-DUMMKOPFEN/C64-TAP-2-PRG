@@ -62,6 +62,8 @@ pub fn call(m: &mut Machine, pc: u16) {
                 }
                 _ => {}
             }
+            // the KERNAL ends with CLI
+            m.r.p &= !crate::cpu::I;
             for z in [0x90, 0x94, 0x95, 0xa3, 0xa4, 0xa5] {
                 m.ram[z] = 0x55;
             }

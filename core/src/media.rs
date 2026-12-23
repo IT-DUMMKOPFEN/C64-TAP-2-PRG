@@ -92,7 +92,7 @@ fn pieces(medium: Medium) -> Vec<(&'static str, String)> {
         ),
         ("runs", format!("{runs}        ldx #0\ncr\n        jsr get\n        sta cibuf,x\n        inx\n        cpx #24\n        bne cr\n        jsr close\n        jmp fin\n")),
         ("close", "close\n        jsr $edef\n        lda #$28\n        jsr $ed11\n        lda #$e0\n        jsr $edb9\n        jmp $edfe\n".into()),
-        ("fin", format!("fin\n{cia}{restore}        ldy #5\nrk\n        ldx kztab,y\n        lda kzsave,y\n        sta $00,x\n        dey\n        bpl rk\n{leave}")),
+        ("fin", format!("fin\n        sei\n{cia}{restore}        ldy #5\nrk\n        ldx kztab,y\n        lda kzsave,y\n        sta $00,x\n        dey\n        bpl rk\n{leave}")),
         ("unpack", unpack),
         ("access", access),
         ("tables", format!("citab\n        !byte {}\nkztab\n        !byte {}\n", order.join(","), kz.join(","))),
@@ -459,8 +459,9 @@ pub struct LevelSet {
 }
 
 impl LevelSet {
+    /// `fits`: can the program with the routine still be packed into a PRG?
     /// `first`: start of the program, `pre`: written between the start of the program and `start`.
-    pub fn new(l: &Levels, start: &Machine, first: &Machine, pre: &[u8], medium: Medium) -> Result<LevelSet, String> {
+    pub fn new(l: &Levels, start: &Machine, first: &Machine, pre: &[u8], medium: Medium, fits: &dyn Fn(&[(u16, Vec<u8>)]) -> Result<(), String>) -> Result<LevelSet, String> {
         // memory that the program itself needs, for example after pressing fire
         let mut pre = pre.to_vec();
         for n in 0..=l.calls.len() {
@@ -510,6 +511,10 @@ impl LevelSet {
             // the program must run exactly as before with the new routine
             if !same_run(first, &r.install(l, 0), r.start) {
                 last = "Das Spiel überschreibt die Lade-Routine / the game overwrites the loading routine".into();
+                continue;
+            }
+            if let Err(e) = fits(&r.install(l, 0)) {
+                last = e;
                 continue;
             }
             let mut files: Vec<(Vec<u8>, usize)> = (0..l.calls.len()).map(|n| r.level(l, n)).collect();

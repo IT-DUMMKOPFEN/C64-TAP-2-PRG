@@ -143,22 +143,7 @@ impl Program {
                 Ok(Output { ext: "prg", prg: r.file, packed: true, notes: r.warnings.into_iter().map(|w| format!("error:{}", w)).collect() })
             }
             Source::Memory { snap, entry, low } => {
-                let mut b = Err(String::new());
-                if !code.is_empty() {
-                    let mut s = snap.clone();
-                    for (a, d) in code {
-                        s.patch(*a, d);
-                    }
-                    for low in [*low, true] {
-                        b = freeze::build(&s, *entry, low, o);
-                        if b.is_ok() {
-                            break;
-                        }
-                    }
-                } else {
-                    b = freeze::build(snap, *entry, *low, o);
-                }
-                let b = b?;
+                let b = build_with(snap, *entry, *low, o, code)?;
                 Ok(Output { ext: "prg", prg: b.prg, packed: b.packed, notes: b.notes })
             }
         }
@@ -341,9 +326,22 @@ fn uses_loader(start: &Machine, snap: &Snapshot) -> bool {
     let (a, b) = (play(false), play(true));
     a.r.pc != b.r.pc || a.cyc != b.cyc || a.ram[0x0400..] != b.ram[0x0400..]
 }
+/// PRG from the memory with some changes (loading routine).
+fn build_with(snap: &Snapshot, entry: Entry, low: bool, o: &Options, code: &[(u16, Vec<u8>)]) -> Result<Built, String> {
+    if code.is_empty() {
+        return freeze::build(snap, entry, low, o);
+    }
+    let mut s = snap.clone();
+    for (a, d) in code {
+        s.patch(*a, d);
+    }
+    freeze::build(&s, entry, low, o).or_else(|e| if low { Err(e) } else { freeze::build(&s, entry, true, o) })
+}
+
 /// Levels between the end of the first loading and the pulse `next`.
 fn find_levels(tap: &Tap, blocks: &[Block], p: &mut Program, next: usize, progress: &mut dyn FnMut(f64)) {
-    let Source::Memory { snap, entry: Entry::Jump, .. } = &p.source else { return };
+    let Source::Memory { snap, entry: Entry::Jump, low } = &p.source else { return };
+    let fits = |code: &[(u16, Vec<u8>)]| build_with(snap, Entry::Jump, *low, &Options::default(), code).map(|_| ());
     let pos = p.last_pulse.min(next);
     let rest: u64 = tap.pulses[pos..next].iter().filter(|x| **x < 1100).map(|x| *x as u64).sum();
     if rest < 15 * PAL_HZ {
@@ -398,7 +396,7 @@ fn find_levels(tap: &Tap, blocks: &[Block], p: &mut Program, next: usize, progre
         let to = l.calls.last().unwrap().to_pulse;
         if pre[h..h + 3].iter().all(|w| *w == 0) && to > reached {
             reached = to;
-            best = Some((l.calls.iter().map(|c| c.entry).collect::<Vec<_>>(), LevelSet::new(&l, &m, &first, &pre, Medium::Disk), LevelSet::new(&l, &m, &first, &pre, Medium::Cart)));
+            best = Some((l.calls.iter().map(|c| c.entry).collect::<Vec<_>>(), LevelSet::new(&l, &m, &first, &pre, Medium::Disk, &fits), LevelSet::new(&l, &m, &first, &pre, Medium::Cart, &fits)));
         }
         if tap.time[next] - tap.time[reached.min(next)] < 40 * PAL_HZ {
             break;
