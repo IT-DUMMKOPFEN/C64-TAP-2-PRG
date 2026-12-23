@@ -121,8 +121,14 @@ pub fn analyze(file: &[u8], progress: &mut dyn FnMut(f64)) -> Result<TapeInfo, S
         for t in turbo::find(&tap.pulses, pos, h.start) {
             programs.push(turbo_file(&tap, t));
         }
-        let p = convert(&tap, &blocks, h, &mut |x| progress(x));
+        let mut p = convert(&tap, &blocks, h, &mut |x| progress(x));
         pos = p.last_pulse.max(h.end);
+        // a lot of data left that belongs to this program: more levels
+        let next = blocks.iter().find(|b| b.start >= pos && b.header().is_some()).map_or(n, |b| b.start);
+        let rest: u64 = tap.pulses[pos.min(next)..next].iter().filter(|x| **x < 1100).map(|x| *x as u64).sum();
+        if p.status == Status::Built && rest > 40 * PAL_HZ {
+            p.notes.push("multiload".into());
+        }
         programs.push(p);
     }
     for t in turbo::find(&tap.pulses, pos, n) {
@@ -186,6 +192,39 @@ fn turbo_file(tap: &Tap, t: turbo::TurboFile) -> Program {
 
 /// Emulated time without tape activity after which loading is finished.
 const IDLE: u64 = 14 * PAL_HZ;
+const IDLE_MORE: u64 = 45 * PAL_HZ;
+/// "Press a key / fire" pages between two parts: play the user while the tape
+/// stands still. Returns the time without tape activity.
+fn operate(m: &mut Machine) -> u64 {
+    let idle = m.cyc.saturating_sub(m.last_active);
+    let step = idle / (PAL_HZ / 4);
+    m.press = idle > 5 * PAL_HZ && step & 3 == 0;
+    // later also up/down, left/right (selections)
+    m.joy = if idle > IDLE && step & 3 == 2 { [1, 2, 4, 8][(step / 4 % 4) as usize] } else { 0 };
+    idle
+}
+
+/// Play the first 40 seconds: does the program run code in $0200-$03FF that
+/// it did not put there itself?
+fn uses_loader(start: &Machine) -> bool {
+    let mut m = start.clone();
+    m.fresh.fill(false);
+    m.last_active = m.cyc;
+    let end = m.cyc + 40 * PAL_HZ;
+    let mut n = 0u32;
+    while m.halt.is_none() && m.cyc < end {
+        m.step();
+        let pc = m.r.pc as usize;
+        if (0x0200..0x0400).contains(&pc) && !m.fresh[pc] && m.wrote[pc] != 0 {
+            return true;
+        }
+        n = n.wrapping_add(1);
+        if n & 0xfff == 0 {
+            operate(&mut m);
+        }
+    }
+    false
+}
 const MAX_TIME: u64 = 45 * 60 * PAL_HZ;
 
 fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f64)) -> Program {
@@ -201,10 +240,11 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
         m.step();
         n = n.wrapping_add(1);
         if n & 0xfff == 0 {
-            let idle = m.cyc.saturating_sub(m.last_active);
-            // "press a key / fire" pages between two parts
-            m.press = idle > 5 * PAL_HZ && (idle / (PAL_HZ / 4)) & 3 == 0;
-            if idle > IDLE || m.cyc > MAX_TIME {
+            let idle = operate(&mut m);
+            // a lot of tape left: try to get past a title or a selection
+            let more = m.turbo_pulses > 0 && tap.time[tap.pulses.len()] - tap.time[m.pos] > 60 * PAL_HZ;
+            let left = tap.time[tap.pulses.len()] - tap.time[m.pos] > 3 * PAL_HZ;
+            if idle > if more { IDLE_MORE } else if left { IDLE + 8 * PAL_HZ } else { IDLE } || m.cyc > MAX_TIME {
                 break;
             }
             if n & 0xfffff == 0 {
@@ -215,6 +255,7 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
     let t_last = m.last_active;
     let end_pos = m.last_active_pos;
     let (h1, turbo_used, parts) = (m.halt.clone(), m.turbo_pulses > 0, m.loads.len());
+    let datafile = m.notes.iter().any(|n| n == "datafile");
     let checks = m.loads.iter().all(|l| l.ok);
     let loads = m.loads.clone();
 
@@ -240,6 +281,9 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
     if !checks {
         p.notes.push("checksum".into());
     }
+    if datafile {
+        p.notes.push("datafile".into());
+    }
     if parts == 0 {
         p.notes.push("nodata".into());
         return p;
@@ -253,11 +297,11 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
         m.step();
         n = n.wrapping_add(1);
         if n & 0xfff == 0 {
-            let idle = m.cyc.saturating_sub(m.last_active);
-            m.press = idle > 5 * PAL_HZ && (idle / (PAL_HZ / 4)) & 3 == 0;
+            operate(&mut m);
         }
     }
     m.press = false;
+    m.joy = 0;
     m.ran_epoch = false;
     let ran = std::mem::take(&mut m.ran);
     m.ran = ran.clone();
@@ -273,6 +317,7 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
     };
     let mut plain_file = if turbo_used { None } else { plain(&m) };
     let mut checked = false;
+    let mut basic_start: Option<Machine> = plain_file.map(|_| m.clone());
     // (machine at the start of the program, kind, low memory still needed)
     let mut found: Option<(Machine, Entry, bool)> = None;
     let mut limit = m.cyc + 8 * PAL_HZ;
@@ -280,7 +325,7 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
     let mut watching = false;
     let mut from = m.r.pc;
     let mut weak_start = true;
-    while plain_file.is_none() && m.cyc < limit {
+    while plain_file.is_none() && m.cyc < limit.min(t_last + 30 * PAL_HZ) {
         let from_basic = m.run_event.map_or(false, |r| r.0 >= t_last);
         if let Some(h) = &m.halt {
             if found.is_none() && matches!(h, Halt::BasicProgram | Halt::Ready) && from_basic {
@@ -291,6 +336,7 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
         if from_basic && !checked {
             checked = true;
             plain_file = plain(&m);
+            basic_start = Some(m.clone());
             continue;
         }
         let pc = m.r.pc;
@@ -307,7 +353,7 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
             let keep = found.as_ref().map_or(0, |f| f.0.cyc);
             // a later start only counts when the loader itself jumps there
             let near_ran = |pc: u16| (pc.saturating_sub(128)..pc.saturating_add(16)).any(|a| ran[a as usize]);
-            let by_loader = if from < 0x0400 { !m.fresh[from as usize] } else { near_ran(from) };
+            let by_loader = if from == 0xa7e1 { true } else if from < 0x0400 { !m.fresh[from as usize] } else { near_ran(from) };
             if found.is_none() || (by_loader && m.cyc - keep < 8 * PAL_HZ) {
                 // right next to code of the loader: only the second choice
                 let near = near_ran(pc);
@@ -329,6 +375,29 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
         m.step();
     }
 
+    // Some programs look at the header in the tape buffer (copy protection):
+    // then the file alone is not enough.
+    if let Some(b) = basic_start.as_ref().filter(|_| plain_file.is_some()) {
+        let run = |wipe: bool| {
+            let mut m = b.clone();
+            if wipe {
+                m.ram[0x033c..0x03fc].fill(0);
+            }
+            let end = m.cyc + 15 * PAL_HZ;
+            while m.halt.is_none() && m.cyc < end {
+                m.step();
+            }
+            (m.r.pc, m.cyc, m.halt)
+        };
+        if run(false) != run(true) {
+            plain_file = None;
+            let mut b = b.clone();
+            // start of the header: type, addresses, name
+            b.wrote[0x033c..0x0351].fill(1);
+            found = Some((b, Entry::Basic, false));
+        }
+    }
+
     if let Some((s, e)) = plain_file {
         p.status = Status::Plain;
         p.prg = s.to_le_bytes().to_vec();
@@ -346,6 +415,11 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
         return p;
     }
 
+    // a BASIC program that goes on after its machine code calls
+    if let Some(b) = basic_start.filter(|_| found.as_ref().map_or(true, |f| m.basic.total >= f.0.basic.total + 3)) {
+        found = Some((b, Entry::Basic, false));
+    }
+
     // machine code block without any start: save the block itself
     if found.is_none() && !turbo_used && h1 == Some(Halt::Ready) {
         let l = loads.last().unwrap();
@@ -357,6 +431,10 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
         p.end = l.end as u32;
         p.areas = vec![(l.start as u32, l.end as u32)];
         p.notes.push("nostart".into());
+        if blocks[l.data].data.len() < l.end.wrapping_sub(l.start) as usize && checks {
+            p.ok = false;
+            p.notes.push("checksum".into());
+        }
         return p;
     }
     let (start, entry, low) = match found {
@@ -375,7 +453,17 @@ fn convert(tap: &Tap, blocks: &[Block], head: &Block, progress: &mut dyn FnMut(f
         }
     };
     let snap = Snapshot::new(&start);
-    match freeze::build(&snap, entry, low, &Options::default()) {
+    let mut low = low;
+    let mut built = Err(String::new());
+    if entry == Entry::Jump && !low && uses_loader(&start) {
+        // the game calls something that the loader left below $0400
+        built = freeze::build(&snap, entry, true, &Options::default());
+        low = built.is_ok();
+    }
+    if built.is_err() {
+        built = freeze::build(&snap, entry, low, &Options::default());
+    }
+    match built {
         Ok(Built { prg, areas, entry: at, notes, .. }) => {
             p.status = Status::Built;
             p.load = 0x0801;

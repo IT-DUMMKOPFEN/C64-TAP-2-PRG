@@ -366,7 +366,7 @@ function card(tape, p, i) {
   }
   p.notes.forEach((n) => body.append(el("div", "note", "⚠ " + note(n))));
   if (o) {
-    const soft = ["mustpack", "packstart", "usestrong", "usefast"];
+    const soft = ["mustpack", "packstart", "usestrong", "usefast", "notext"];
     o.notes.forEach((n) => body.append(soft.includes(n) ? el("div", "note info", "ⓘ " + note(n)) : el("div", "note", "⚠ " + note(n))));
   }
   if (p.size && state.opts.cheats === "yes") body.append(cheatBox(tape, p, i));

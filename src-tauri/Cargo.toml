@@ -1,6 +1,6 @@
 [package]
 name = "c64-tap-2-prg"
-version = "0.3.0"
+version = "0.4.0"
 description = "C64-TAP-2-PRG - turns C64 tape images into PRG files"
 authors = ["IT-Dummkopfen"]
 license = "MIT"

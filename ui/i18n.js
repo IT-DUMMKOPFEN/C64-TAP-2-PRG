@@ -19,6 +19,9 @@ const I18N = {
     n_checksum: "Lesefehler auf dem Tape: Die Prüfsumme stimmt nicht. Das Programm kann fehlerhaft sein.",
     n_nodata: "Nach dem Vorspann fehlen die Daten.",
     n_nostart: "Es wurde keine Startadresse gefunden. Bitte mit SYS starten.",
+    n_multiload: "Auf dem Tape liegen danach noch weitere Daten (Level). Im PRG ist nur, was beim Start geladen wird. Zum Nachladen braucht das Spiel weiter das Tape.",
+    n_datafile: "Das Programm lädt beim Start eine Datendatei vom Tape. Das kann das PRG nicht, es wird so nicht laufen.",
+    n_notext: "Der Text wird bei diesem Programm nicht gezeigt: Der Entpacker braucht diesen Speicher.",
     n_guess: "Der Startpunkt ist geschätzt. Bitte im Emulator prüfen.",
     n_jam: "Der Loader ist bei ${a} abgestürzt. Vielleicht ist das Tape beschädigt oder der Kopierschutz unbekannt.",
     n_tapeend: "Das Tape war zu Ende, bevor alles geladen war.",
@@ -69,7 +72,7 @@ const I18N = {
       <div class="about">
         <img src="logo.png" class="about-logo" alt="">
         <h2>C64-TAP-2-PRG</h2>
-        <div class="v">Version 0.3</div>
+        <div class="v">Version 0.4</div>
         <p>Macht aus C64-Tapes (TAP) startfertige PRG-Dateien.</p>
         <p>Done by IT-DUMMKOPFEN · MIT License</p>
         <p><code>github.com/IT-DUMMKOPFEN/C64-TAP-2-PRG</code></p>
@@ -94,6 +97,9 @@ const I18N = {
     n_checksum: "Read error on the tape: the checksum is wrong. The program may be damaged.",
     n_nodata: "The data after the header is missing.",
     n_nostart: "No start address was found. Please start it with SYS.",
+    n_multiload: "There is more data (levels) behind it on the tape. The PRG only contains what is loaded at the start. For more levels the game still needs the tape.",
+    n_datafile: "The program loads a data file from tape when it starts. The PRG cannot do that, so it will not run.",
+    n_notext: "The text is not shown for this program: the unpacker needs that memory.",
     n_guess: "The start point is a guess. Please check it in an emulator.",
     n_jam: "The loader crashed at ${a}. The tape may be damaged or the copy protection is unknown.",
     n_tapeend: "The tape ended before everything was loaded.",
@@ -144,7 +150,7 @@ const I18N = {
       <div class="about">
         <img src="logo.png" class="about-logo" alt="">
         <h2>C64-TAP-2-PRG</h2>
-        <div class="v">Version 0.3</div>
+        <div class="v">Version 0.4</div>
         <p>Turns C64 tapes (TAP) into ready-to-run PRG files.</p>
         <p>Done by IT-DUMMKOPFEN · MIT License</p>
         <p><code>github.com/IT-DUMMKOPFEN/C64-TAP-2-PRG</code></p>

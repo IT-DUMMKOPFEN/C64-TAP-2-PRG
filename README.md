@@ -36,6 +36,7 @@ Nicht jedes Spiel lässt sich automatisch spielen, dann findet die Suche nichts.
 
 - Normale Aufnahmen (Kernal-Format) werden direkt gelesen und Byte für Byte übernommen. Ist die erste Aufnahme beschädigt, hilft die Wiederholung auf dem Tape.
 - Für alles andere enthält das Programm einen kleinen C64 (6510 mit illegalen Opcodes, beide CIAs, Datasette). Er führt den Original-Loader vom Tape aus, auch wenn dieser verschlüsselt ist oder mehrere Teile nachlädt.
+- Lädt ein BASIC-Programm mehrere Teile nach, folgt ein kleiner BASIC-Interpreter dem Programm. Aus allen Teilen wird ein PRG.
 - Sobald das Laden fertig ist und das Programm startet, wird der Speicher als ein einziges PRG gesichert. Dieses PRG wird vor dem Speichern noch einmal im eingebauten C64 geprüft.
 - Einzelne „Turbo Tape 64“-Dateien ohne Loader werden ebenfalls erkannt.
 - Sicherungskopien auf dem Tape werden erkannt und nur einmal gespeichert.
@@ -44,7 +45,8 @@ Es sind **keine Commodore-ROMs** enthalten. Die wenigen ROM-Routinen, die Loader
 
 ## Grenzen
 
-- Spiele, die später weitere Level vom Tape nachladen, werden nur bis zum Spielstart umgewandelt.
+- Spiele, die später weitere Level vom Tape nachladen, werden nur bis zum Spielstart umgewandelt. Die App weist darauf hin.
+- Programme, die nach dem Start eine Datendatei vom Tape lesen, laufen nicht. Auch das zeigt die App an.
 - Manche Kopierschutz-Loader können scheitern, zum Beispiel wenn sie das ROM als Schlüssel benutzen.
 - Keine C16/Plus4-Tapes.
 
@@ -72,11 +74,11 @@ Turns C64 tapes (`.tap`) into ready-to-run `.prg` files, for Windows 11, macOS (
 
 Drop a TAP file into the window, wait a moment, save the PRG, load it and type `RUN`.
 
-Normal recordings are copied byte by byte. For everything else a small built-in C64 runs the original loader from the tape, even encrypted or multi-part ones, and saves the finished memory as one PRG. Packing is optional (strong or fast), with a flashing border, your own text or both while unpacking. Programs that use nearly the whole memory are always packed because they do not fit otherwise. No Commodore ROMs are included.
+Normal recordings are copied byte by byte; parts loaded by a BASIC program become one PRG. For everything else a small built-in C64 runs the original loader from the tape, even encrypted or multi-part ones, and saves the finished memory as one PRG. Packing is optional (strong or fast), with a flashing border, your own text or both while unpacking. Programs that use nearly the whole memory are always packed because they do not fit otherwise. No Commodore ROMs are included.
 
 Drop single tapes or whole folders. With "Cheats: Yes" the built-in C64 plays each game, finds counters such as lives, checks the cheat in a second run and adds a cheat selector (keyboard or joystick 2) to the PRG. You can add your own POKEs.
 
-Limits: games that load more levels later are only converted up to the start of the game, and some copy protection loaders may fail.
+Limits: games that load more levels later are only converted up to the start of the game, programs that read a data file from tape do not run, and some copy protection loaders may fail.
 
 ---
 

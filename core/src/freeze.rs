@@ -2,8 +2,9 @@
 
 use crate::cpu::I;
 use crate::cpu::Regs;
-use crate::machine::{Cia, Machine, W_CPU, W_LOAD};
+use crate::machine::{char_byte, Cia, Machine, W_CPU, W_LOAD};
 use crate::tap::Tap;
+use crate::tiny;
 use c64pack_core::decrunch::{self, Lang};
 use c64pack_core::pack::{screen_codes, Effect};
 use c64pack_core::{asm, Mode};
@@ -107,14 +108,15 @@ impl Menu {
     fn apply(&self) -> &'static str {
         "        lda #$34\n        sta $01\n        ldx #0\nch_l\n        ldy ch_tab,x\n        bmi ch_e\n        lda ch_on,y\n        beq ch_s\n        lda ch_tab+1,x\n        sta ch_st+1\n        lda ch_tab+2,x\n        sta ch_st+2\n        lda ch_tab+3,x\nch_st\n        sta $ffff\nch_s\n        inx\n        inx\n        inx\n        inx\n        bne ch_l\nch_e\n"
     }
-    fn table(&self) -> String {
-        let mut s = String::from("ch_tab\n");
+    fn table(&self) -> Vec<u8> {
+        let mut t = Vec::new();
         for (i, (_, p)) in self.items.iter().enumerate() {
             for (a, v) in p {
-                s += &format!("        !byte {},${:02X},${:02X},${:02X}\n", i, a & 255, a >> 8, v);
+                t.extend([i as u8, *a as u8, (*a >> 8) as u8, *v]);
             }
         }
-        s + "        !byte $ff\n"
+        t.push(0xff);
+        t
     }
 }
 
@@ -144,13 +146,35 @@ pub struct Snapshot {
     cia1: Cia,
     cia2: Cia,
     cia_wrote: [bool; 2],
+    /// copies of the character ROM: (to, from, length)
+    chars: Vec<(u16, u16, u16)>,
 }
 
 impl Snapshot {
     pub fn new(m: &Machine) -> Snapshot {
+        // memory that was never used does not need the power-on pattern
+        let mut ram = m.ram.clone();
+        for a in 0x0800..0x10000 {
+            if m.wrote[a] == 0 {
+                ram[a] = 0;
+            }
+        }
+        let mut chars: Vec<(u16, u16, u16)> = Vec::new();
+        for (&a, &s) in &m.chars {
+            if m.ram[a as usize] != char_byte(s) {
+                continue;
+            }
+            match chars.last_mut() {
+                Some(l) if l.0 + l.2 == a && l.1 + l.2 == s => l.2 += 1,
+                _ => chars.push((a, s, 1)),
+            }
+        }
+        chars.retain(|c| c.2 >= 8);
+        chars.truncate(12);
         Snapshot {
+            chars,
             r: m.r,
-            ram: m.ram.clone(),
+            ram,
             wrote: m.wrote.clone(),
             ran: m.ran.clone(),
             color: m.color.clone(),
@@ -238,6 +262,7 @@ impl Pack {
 /// Effects while unpacking. All memory is RAM then ($01 = $34); INC $01
 /// makes the I/O chips visible for a moment, so effects never touch the
 /// program, even if it uses $D000-$DFFF.
+#[derive(Clone)]
 struct Fx {
     border: bool,
     blink: bool,
@@ -354,6 +379,7 @@ fn merge(wrote: &[u8], from: u32, gap: u32) -> Vec<(u32, u32)> {
     v
 }
 
+#[derive(Clone)]
 struct Runs(Vec<(u16, Vec<u8>)>);
 impl Runs {
     fn add(&mut self, a: u16, v: u8) {
@@ -399,7 +425,7 @@ fn low_memory(m: &Snapshot, entry: Entry, low: bool, wipe: (usize, usize), r: &m
         let ptr = (0x2b..0x33).contains(&a) || a == 0x9d;
         // SYS and the unpacker use the BASIC part of the zero page; put the
         // values after power-on back ($73-$8A is a routine of the ROM)
-        let used = entry == Entry::Jump && a < 0x90 && !(0x73..0x8b).contains(&a);
+        let used = entry == Entry::Jump && (a < 0x90 && !(0x73..0x8b).contains(&a) || (0xb7..0xc5).contains(&a));
         if used || m.wrote[a] != 0 || (ptr && !(a >= 0x2f && m.ram[a] == [3, 8][(a - 0x2f) & 1])) {
             r.add(a as u16, m.ram[a]);
         }
@@ -419,15 +445,39 @@ fn low_memory(m: &Snapshot, entry: Entry, low: bool, wipe: (usize, usize), r: &m
         }
     }
     // variables in $0200-$03FF, but not the loader itself
+    let fills = low_fills(m, low);
     let mut x = Runs(Vec::new());
     for a in (0x200..0x300usize).chain(0x334..0x400) {
-        if m.wrote[a] != 0 && m.wrote[a] & W_LOAD == 0 && !m.ran[a] {
+        if low_var(m, a) && !fills.iter().any(|f| (f.0..f.0 + f.1).contains(&a)) {
             x.add(a as u16, m.ram[a]);
         }
     }
     if x.table().len() < 120 {
         r.0.extend(x.0);
     }
+}
+
+fn low_var(m: &Snapshot, a: usize) -> bool {
+    m.wrote[a] != 0 && m.wrote[a] & W_LOAD == 0 && !m.ran[a]
+}
+
+/// Longer ranges in $0200-$03FF that the program cleared: (start, length).
+fn low_fills(m: &Snapshot, low: bool) -> Vec<(usize, usize)> {
+    let mut v: Vec<(usize, usize)> = Vec::new();
+    if low {
+        return v;
+    }
+    for a in (0x200..0x300usize).chain(0x334..0x400) {
+        if low_var(m, a) && m.ram[a] == 0 {
+            match v.last_mut() {
+                Some(l) if l.0 + l.1 == a => l.1 += 1,
+                _ => v.push((a, 1)),
+            }
+        }
+    }
+    v.retain(|f| f.1 >= 24);
+    v.truncate(4);
+    v
 }
 
 fn chips(m: &Snapshot, r: &mut Runs) {
@@ -457,14 +507,37 @@ fn chips(m: &Snapshot, r: &mut Runs) {
         r.0.push((b + 13, vec![0x7f]));
         // the tape line stays off, there is no tape any more
         let mask = c.mask & if k == 0 { 0x0f } else { 0x1f };
-        if mask != 0 {
+        // NMIs cannot be blocked: go_source() allows them at the very end
+        if mask != 0 && k == 0 {
             r.0.push((b + 13, vec![0x80 | mask]));
         }
         r.0.push((b + 14, vec![c.cr[0] | 0x10, c.cr[1] | 0x10]));
     }
 }
 
-fn hole_source(m: &Snapshot, at: u32, entry: Entry, mode: Pack, fx: &Fx, mv: (u32, u32, u32), segs: &[(u32, u32)], table: &[u8], color: &[u8], wipe: Option<usize>, menu: Option<&Menu>) -> String {
+/// Data for the unpacker: memory/chip values, colour RAM, cheats.
+struct Tables {
+    runs: Vec<u8>,
+    color: Vec<u8>,
+    cheats: Vec<u8>,
+    /// address if they are not part of the code
+    at: Option<u32>,
+}
+
+impl Tables {
+    fn all(&self) -> [(&'static str, &[u8]); 3] {
+        [("rs_tab", &self.runs), ("cr_tab", &self.color), ("ch_tab", &self.cheats)]
+    }
+    fn offset(&self, label: &str) -> u32 {
+        self.all().iter().take_while(|x| x.0 != label).map(|x| x.1.len() as u32).sum()
+    }
+    fn bytes(&self) -> Vec<u8> {
+        self.all().iter().flat_map(|x| x.1.to_vec()).collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hole_source(m: &Snapshot, at: u32, low: bool, entry: Entry, mode: Pack, fx: &Fx, mv: (u32, u32, u32), segs: &[(u32, u32)], tables: &Tables, finish: Option<u32>, menu: Option<&Menu>) -> String {
     let (from, to, len) = mv;
     let mut s = format!("DC_ZP = ${:02X}\n", ZP);
     s += &decrunch::zp_defs();
@@ -488,41 +561,57 @@ fn hole_source(m: &Snapshot, at: u32, entry: Entry, mode: Pack, fx: &Fx, mv: (u3
     let sp = if entry == Entry::Basic { 0xf6 } else { m.r.sp };
     s += &format!("        ldx #${:02X}\n        txs\n        lda #$35\n        sta $01\n", sp);
     s += fx.end();
-    if color.is_empty() {
+    if tables.color.is_empty() {
         // normal colours after power-on
         s += "        lda #$0e\n        ldx #0\nfx_c\n        sta $d800,x\n        sta $d900,x\n        sta $da00,x\n        sta $db00,x\n        inx\n        bne fx_c\n";
     } else {
         s += "        lda #<cr_tab\n        sta dc_src\n        lda #>cr_tab\n        sta dc_src+1\n        lda #$00\n        sta dc_dst\n        lda #$d8\n        sta dc_dst+1\n        jsr dc_decrunch\n";
     }
+    for (i, (a, n)) in low_fills(m, low).iter().enumerate() {
+        s += &format!("        lda #0\n        ldx #{}\nlf_{i}\n        sta ${:04X},x\n        dex\n        bne lf_{i}\n        sta ${:04X}\n", n - 1, a, a);
+    }
+    if !m.chars.is_empty() {
+        // the C64 brings its own character ROM
+        s += "        lda #$33\n        sta $01\n";
+        for (i, &(to, src, len)) in m.chars.iter().enumerate() {
+            s += "        ldx #0\n";
+            for k in 0..len / 256 {
+                s += &format!("ch_{i}_{k}\n        lda ${:04X},x\n        sta ${:04X},x\n        inx\n        bne ch_{i}_{k}\n", src + k * 256, to + k * 256);
+            }
+            if len & 255 != 0 {
+                let o = len & 0xff00;
+                s += &format!("ch_{i}_r\n        lda ${:04X},x\n        sta ${:04X},x\n        inx\n        cpx #{}\n        bne ch_{i}_r\n", src + o, to + o, len & 255);
+            }
+        }
+        s += "        lda #$35\n        sta $01\n";
+    }
     s += "rs_run\n        jsr rs_get\n        beq rs_e\n        tax\n        jsr rs_get\n        sta rs_st+1\n        jsr rs_get\n        sta rs_st+2\nrs_cp\n        jsr rs_get\nrs_st\n        sta $ffff\n        inc rs_st+1\n        bne rs_n\n        inc rs_st+2\nrs_n\n        dex\n        bne rs_cp\n        beq rs_run\nrs_e\n        lda $dc0d\n        lda $dd0d\n";
     if let Some(c) = menu {
         s += c.apply();
     }
-    match entry {
-        Entry::Basic => {
-            s += "        lda #$37\n        sta $01\n        cli\n        jsr $a659\nfr_go\n        jmp $a7ae\n";
-        }
-        Entry::Jump => match wipe {
-            Some(a) => s += &format!("fr_go\n        jmp ${:04X}\n", a),
-            None => s += &go_source(m),
-        },
+    match finish {
+        Some(a) => s += &format!("fr_go\n        jmp ${:04X}\n", a),
+        None => s += &go_source(m, entry),
     }
     s += "rs_get\n        lda rs_tab\n        inc rs_get+1\n        bne rs_g\n        inc rs_get+2\nrs_g\n        cmp #0\n        rts\n";
     s += &mode.routine(&fx.token());
     s += &fx.data();
-    if let Some(c) = menu {
-        s += &c.table();
-    }
     s += "sg_tab\n";
     for (d, src) in segs {
         s += &format!("        !byte ${:02X},${:02X},${:02X},${:02X}\n", d >> 8, d & 255, src & 255, src >> 8);
     }
     s += "        !byte 0\n";
-    for (label, data) in [("rs_tab", table), ("cr_tab", color)] {
-        s += &format!("{}\n", label);
-        for c in data.chunks(16) {
-            let b: Vec<String> = c.iter().map(|v| format!("${:02X}", v)).collect();
-            s += &format!("        !byte {}\n", b.join(","));
+    for (label, data) in tables.all() {
+        match tables.at {
+            // inside the packed data
+            Some(at) => s = format!("{} = ${:04X}\n", label, at + tables.offset(label)) + &s,
+            None => {
+                s += &format!("{}\n", label);
+                for c in data.chunks(16) {
+                    let b: Vec<String> = c.iter().map(|v| format!("${:02X}", v)).collect();
+                    s += &format!("        !byte {}\n", b.join(","));
+                }
+            }
         }
     }
     s
@@ -547,12 +636,15 @@ pub fn build(m: &Snapshot, entry: Entry, low: bool, o: &Options) -> Result<Built
     for (pack, clean) in tries {
         let clean = clean && entry == Entry::Jump;
         let fx = Fx::new(o, pack)?;
-        let mut full = None;
-        let mut r = build_mode(m, entry, pack, &fx, menu, low, clean, None, &mut full);
-        if let (Err(_), Some(w)) = (&r, full) {
-            // no free memory: borrow an area filled with one value and
-            // clean it afterwards
-            r = build_mode(m, entry, pack, &fx, menu, low, clean, Some(w), &mut None);
+        let mut places = Vec::new();
+        let mut r = build_mode(m, entry, pack, &fx, menu, low, clean, None, &mut places);
+        // no free memory: the unpacker works inside the program and this
+        // area is restored at the very end
+        for place in places {
+            if r.is_ok() {
+                break;
+            }
+            r = build_mode(m, entry, pack, &fx, menu, low, clean, Some(place), &mut Vec::new());
         }
         match r {
             Ok(mut b) => {
@@ -575,17 +667,55 @@ pub fn build(m: &Snapshot, entry: Entry, low: bool, o: &Options) -> Result<Built
     Err(last)
 }
 
-/// Routine in the dead part of the stack page: cleans the borrowed area.
-fn wipe_source(m: &Snapshot, at: usize, hole: u32, pages: u32, v: u8) -> String {
-    let mut s = format!("* = ${:04X}\n        ldx #0\n        lda #${:02X}\nw_l\n", at, v);
-    for k in 0..pages {
-        s += &format!("        sta ${:04X},x\n", hole + k * 256);
+/// PAL/NTSC flag of the KERNAL, games read it.
+const PAL: usize = 0x02a6;
+
+/// Last routine: restores the area of the unpacker and starts the program.
+/// `pad`: (position, NOPs) keeps the byte `ptf` free inside the code.
+fn finish_source(m: &Snapshot, entry: Entry, at: u32, src: u32, l: &Place, pad: Option<(usize, usize)>) -> String {
+    let mut s = format!("* = ${:04X}\n        lda #$34\n        sta $01\n", at);
+    s += &tiny::source(ZP, src, l.start);
+    // the last bytes would overwrite the end mark while it is still needed
+    let mut parts = Vec::new();
+    for a in l.end - 2..l.end {
+        parts.push(format!("        lda #${:02X}\n        sta ${:04X}\n", m.ram[a as usize], a));
     }
-    s + "        inx\n        bne w_l\n" + &go_source(m)
+    for i in 0..6 {
+        let a = ZP as usize + i;
+        parts.push(format!("        lda #${:02X}\n        sta ${:02X}\n", m.ram[a], a));
+    }
+    if let Some((k, n)) = pad {
+        parts.insert(k, format!("{}        jmp pt_s\nptf\n        !byte ${:02X}\npt_s\n", "        nop\n".repeat(n), m.ram[PAL]));
+    }
+    s += &parts.concat();
+    s + &go_source(m, entry)
 }
 
-fn go_source(m: &Snapshot) -> String {
-    format!(
+/// Registers, memory configuration, jump.
+fn go_source(m: &Snapshot, entry: Entry) -> String {
+    if entry == Entry::Basic {
+        // RUN clears the stack and returns to the address on it
+        return "        lda #$37\n        sta $01\n        lda #$a7\n        pha\n        lda #$ad\n        pha\n        cli\nfr_go\n        jmp $a659\n".into();
+    }
+    let nmi = if m.cia_wrote[1] && m.cia2.irq() {
+        // The loader left an NMI unanswered, so no other one can happen.
+        // Do the same: cause one, catch it here, never read $DD0D.
+        let c = &m.cia2;
+        format!(
+            "        lda #$35\n        sta $01\n        lda #<nm_h\n        sta $fffa\n        lda #>nm_h\n        sta $fffb\n        lda #$10\n        sta $dd04\n        lda #0\n        sta $dd05\n        lda #${:02X}\n        sta $dd0d\n        lda #$19\n        sta $dd0e\nnm_w\n        jmp nm_w\nnm_h\n        pla\n        pla\n        pla\n        lda #${:02X}\n        sta $fffa\n        lda #${:02X}\n        sta $fffb\n        lda #${:02X}\n        sta $dd04\n        lda #${:02X}\n        sta $dd05\n        lda #${:02X}\n        sta $dd0e\n",
+            0x81 | c.mask,
+            m.ram[0xfffa],
+            m.ram[0xfffb],
+            c.latch[0] & 255,
+            c.latch[0] >> 8,
+            c.cr[0] | 0x10
+        )
+    } else if m.cia_wrote[1] && m.cia2.mask & 0x1f != 0 {
+        format!("        lda #$35\n        sta $01\n        lda #${:02X}\n        sta $dd0d\n", 0x80 | (m.cia2.mask & 0x1f))
+    } else {
+        String::new()
+    };
+    nmi + &format!(
         "        lda #${:02X}\n        sta $01\n        lda #${:02X}\n        pha\n        lda #${:02X}\n        ldx #${:02X}\n        ldy #${:02X}\n        plp\nfr_go\n        jmp ${:04X}\n",
         m.ram[1] | 0x20,
         m.r.p & !0x10,
@@ -596,9 +726,20 @@ fn go_source(m: &Snapshot) -> String {
     )
 }
 
-/// `wipe`: (address, pages) of a borrowed area. `full` is set when the build
-/// fails only because there is no free memory.
-fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, menu: Option<&Menu>, low: bool, clean: bool, wipe: Option<(u32, u32)>, full: &mut Option<(u32, u32)>) -> Result<Built, String> {
+/// Area inside the program that is used by the unpacker.
+#[derive(Clone)]
+struct Place {
+    start: u32,
+    end: u32,
+    /// room for the code at the beginning
+    code: u32,
+    /// packed content, it waits at the end of the area
+    packed: Vec<u8>,
+}
+
+/// `place`: borrowed area. `places` gets possible areas when the build fails
+/// only because there is no free memory.
+fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, menu: Option<&Menu>, low: bool, clean: bool, place: Option<Place>, places: &mut Vec<Place>) -> Result<Built, String> {
     let from = if low { 0x0200 } else { 0x0400 };
     let mut gap = 64;
     let mut segs = merge(&m.wrote, from, gap);
@@ -621,47 +762,83 @@ fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, menu: Option<&Men
         v.extend(segs.iter().filter(|s| s.0 >= 0xa000));
         segs = v;
     }
-    if let Some((h, pages)) = wipe {
-        segs = segs
-            .iter()
-            .flat_map(|&(a, b)| [(a, b.min(h)), (a.max(h + pages * 256), b)])
-            .filter(|(a, b)| a < b)
-            .collect();
+    if let Some(l) = &place {
+        if m.chars.iter().any(|c| (c.0 as u32) < l.end && (c.0 + c.2) as u32 > l.start) {
+            return Err("Kein Platz / no room".into());
+        }
     }
-    let mut runs = Runs(Vec::new());
+    let mut notes = Vec::new();
+    let mut fx = std::borrow::Cow::Borrowed(fx);
+    if let Some(l) = &place {
+        // the text would be in the middle of the unpacker
+        if !fx.text.is_empty() && l.start < 0x07e8 && l.end > fx.addr() {
+            fx = std::borrow::Cow::Owned(Fx { border: fx.border, blink: false, text: vec![] });
+            notes.push("notext".to_string());
+        }
+        segs = segs.iter().flat_map(|&(a, b)| [(a, b.min(l.start)), (a.max(l.end), b)]).filter(|(a, b)| a < b).collect();
+    }
+    let fx = &*fx;
+    let mut base = Runs(Vec::new());
     // the text stays visible until the end, then the program gets its bytes
     if !fx.text.is_empty() {
         let (ta, te) = (fx.addr(), 0x07e8);
         segs = segs.iter().flat_map(|&(a, b)| [(a, b.min(ta)), (a.max(te), b)]).filter(|(a, b)| a < b).collect();
         for a in ta..te {
-            runs.add(a as u16, m.ram[a as usize]);
+            base.add(a as u16, m.ram[a as usize]);
         }
     }
     // tiny ranges go into the table
     segs.retain(|&(a, b)| {
         if b - a <= 24 && !(0xd000..0xe000).contains(&a) {
-            (a..b).for_each(|x| runs.add(x as u16, m.ram[x as usize]));
+            (a..b).for_each(|x| base.add(x as u16, m.ram[x as usize]));
             false
         } else {
             true
         }
     });
+    // colour RAM as the loader left it
+    let mut color = if m.color_wrote { mode.compress(&m.color[..1000]) } else { vec![] };
+    if color.len() > if mode == Pack::Store { 1002 } else { 800 } {
+        color.clear();
+        notes.push("color".to_string());
+    }
 
-    // pack; the last bytes below $FFFF may have to stay unpacked
+    // the last bytes below $FFFF may have to stay unpacked
     let mut tail = 0u32;
-    let (packed, starts, tail_at) = loop {
+    let (packed, starts, runs, tables, finish) = loop {
         let mut s2 = segs.clone();
-        let mut tail_at = 0;
+        let mut runs = Runs(base.0.clone());
         if tail > 0 {
             if let Some(l) = s2.last_mut() {
-                l.1 -= tail.min(l.1 - l.0 - 1);
-                tail_at = l.1;
+                let cut = l.1 - tail.min(l.1 - l.0 - 1);
+                for a in cut..l.1 {
+                    runs.add(a as u16, m.ram[a as usize]);
+                }
+                l.1 = cut;
             }
+        }
+        chips(m, &mut runs);
+        let finish = finish_at(m, entry, low, place.as_ref(), &segs, &mut runs)?;
+        let mut tables = Tables { runs: runs.table(), color: color.clone(), cheats: menu.map_or(vec![], |c| c.table()), at: None };
+        let mut mem = std::borrow::Cow::Borrowed(&m.ram);
+        if let Some(l) = &place {
+            // tables and packed content of the area travel with the data
+            let wait = l.end - l.packed.len() as u32;
+            let t = tables.bytes();
+            let at = wait - (t.len() as u32).min(wait);
+            if at < l.start + l.code {
+                return Err("Kein Platz / no room".into());
+            }
+            tables.at = Some(at);
+            mem.to_mut()[at as usize..wait as usize].copy_from_slice(&t);
+            mem.to_mut()[wait as usize..l.end as usize].copy_from_slice(&l.packed);
+            s2.push((at, l.end));
+            s2.sort();
         }
         let mut packed = Vec::new();
         let mut info = Vec::new();
         for &(a, b) in &s2 {
-            let d = &m.ram[a as usize..b as usize];
+            let d = &mem[a as usize..b as usize];
             let c = mode.compress(d);
             let (check, diff) = mode.decompress(&c)?;
             if check != d {
@@ -669,6 +846,9 @@ fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, menu: Option<&Men
             }
             info.push((a, b, packed.len() as u32, diff.max(0) as u32));
             packed.extend(c);
+        }
+        if packed.len() > 0xc800 {
+            return Err("Das PRG wäre zu groß / the PRG would be too large".into());
         }
         let p = TOP - packed.len() as u32;
         let fits = info.iter().enumerate().all(|(i, &(a, b, off, diff))| {
@@ -678,50 +858,18 @@ fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, menu: Option<&Men
             own && next
         });
         if fits {
-            break (packed, info.iter().map(|x| (x.0, p + x.2)).collect::<Vec<_>>(), tail_at);
+            break (packed, info.iter().map(|x| (x.0, p + x.2)).collect::<Vec<_>>(), runs, tables, finish);
         }
         tail = if tail == 0 { 8 } else { tail * 2 };
         if tail > 128 {
             return Err("Das Programm füllt den ganzen Speicher und passt nicht in ein PRG / the program fills the whole memory and does not fit into one PRG".into());
         }
     };
-    if tail > 0 {
-        let e = segs.last().unwrap().1;
-        for a in tail_at..e {
-            runs.add(a as u16, m.ram[a as usize]);
-        }
-    }
-    chips(m, &mut runs);
-    // the cleaning routine sits directly below the stack
-    let wipe_len = 32 + 3 * wipe.map_or(0, |w| w.1 as usize);
-    let wipe_at = (0x100 + m.r.sp as usize - 6).saturating_sub(wipe_len).max(0x100);
-    low_memory(m, entry, low, if wipe.is_some() { (wipe_at, wipe_at + wipe_len) } else { (0, 0) }, &mut runs);
-    let wipe_go = match wipe {
-        Some((h, pages)) => {
-            let a = asm::assemble(&wipe_source(m, wipe_at, h, pages, m.ram[h as usize]), &|_| None)?;
-            let go = a.sym("fr_go")?;
-            let code = a.single()?;
-            if code.1.len() > wipe_len {
-                return Err("Interner Fehler / internal error (wipe)".into());
-            }
-            runs.0.push(code);
-            Some(go)
-        }
-        None => None,
-    };
-    let table = runs.table();
-    // colour RAM as the loader left it
-    let mut color = if m.color_wrote { mode.compress(&m.color[..1000]) } else { vec![] };
-    let mut notes = Vec::new();
-    if color.len() > if mode == Pack::Store { 1002 } else { 800 } {
-        color.clear();
-        notes.push("color".to_string());
-    }
     let plen = packed.len() as u32;
     let p = TOP - plen;
 
     let assemble = |at: u32, from: u32| -> Result<(Vec<u8>, u16), String> {
-        let a = asm::assemble(&hole_source(m, at, entry, mode, fx, (from, p, plen), &starts, &table, &color, wipe.map(|_| wipe_at), menu), &|_| None)?;
+        let a = asm::assemble(&hole_source(m, at, low, entry, mode, fx, (from, p, plen), &starts, &tables, finish.map(|f| f.0), menu), &|_| None)?;
         let go = a.sym("fr_go")?;
         Ok((a.single()?.1, go))
     };
@@ -763,17 +911,26 @@ fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, menu: Option<&Men
         let keep = runs.0.iter().any(|(x, d)| (*x as u32) < e && *x as u32 + d.len() as u32 > a);
         allowed && !keep && !busy.iter().any(|b| a < b.1 && b.0 < e)
     };
-    let hole = match wipe {
-        Some((h, n)) if n >= pages && (file_end <= h || h + n * 256 <= 0x0801) && h + n * 256 <= p => h,
-        Some(_) => return Err("Kein Platz / no room".into()),
+    let hole = match &place {
+        Some(l) => {
+            let e = l.start + need;
+            if need > l.code || (l.start < file_end && e > 0x0801) || e > p {
+                return Err("Kein Platz / no room".into());
+            }
+            l.start
+        }
         None => {
             let h = (0xc000..0xd000)
                 .step_by(256)
                 .chain((0x0800..0xa000).rev().step_by(16))
                 .chain((0x0334..0x0800).step_by(4))
                 .find(|a| free(*a));
-            if h.is_none() && entry == Entry::Jump && m.r.sp >= 0x70 {
-                *full = same_value(m, &runs, file_end + 512, p.saturating_sub(512), pages);
+            if h.is_none() {
+                // without its tables the code is much smaller
+                let t = tables.bytes().len() as u32;
+                let code = (clen - t + 255) / 256 * 256;
+                *places = find_places(m, &runs, code, t + 190, file_end - t, p);
+                places.retain(|l| !low || l.start >= 0x0400);
             }
             h.ok_or("Kein freier Speicher für den Entpacker / no free memory for the unpacker")?
         }
@@ -786,7 +943,7 @@ fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, menu: Option<&Men
     prg.extend(&packed);
 
     let check_color = !color.is_empty() || !m.color_wrote;
-    let end = wipe_go.unwrap_or(go);
+    let end = finish.map_or(go, |f| f.1);
     verify(m, &prg, begin, end, &shown, entry, check_color, None)?;
     if let Some(c) = menu {
         verify(m, &prg, begin, end, &shown, entry, check_color, Some((c, flags)))?;
@@ -794,21 +951,82 @@ fn build_mode(m: &Snapshot, entry: Entry, mode: Pack, fx: &Fx, menu: Option<&Men
     Ok(Built { prg, areas: shown, entry: if entry == Entry::Jump { Some(m.r.pc) } else { None }, packed: true, notes })
 }
 
-/// Area filled with one single value, large enough for the unpacker.
-fn same_value(m: &Snapshot, runs: &Runs, from: u32, to: u32, pages: u32) -> Option<(u32, u32)> {
-    let need = pages * 256;
-    let touched = |a: u32| runs.0.iter().any(|(x, d)| (*x as u32) < a + need && *x as u32 + d.len() as u32 > a);
-    let mut run = 0;
-    for (lo, hi) in [(0xc000, 0xd000), (from, 0xa000)] {
-        for a in lo.max(from)..hi.min(to) {
-            run = if a > lo.max(from) && m.ram[a as usize] == m.ram[a as usize - 1] { run + 1 } else { 1 };
-            if run >= need && !touched(a + 1 - need) {
-                return Some((a + 1 - need, pages));
+/// Areas that become so small that the unpacker fits in front of their own
+/// packed content.
+fn find_places(m: &Snapshot, runs: &Runs, need: u32, tables: u32, file_end: u32, p: u32) -> Vec<Place> {
+    let mut out: Vec<Place> = Vec::new();
+    for len in [0x600u32, 0x800, 0xc00, 0x1000, 0x1800, 0x2000, 0x3000, 0x4000, 0x6000] {
+        if len < need + tables + 0x40 {
+            continue;
+        }
+        for start in std::iter::once(0x0340).chain((0x0400..0xff00u32).step_by(0x100)) {
+            let (code, end) = (start + need, start + len);
+            // the code must not touch the file, the moved data or the I/O area;
+            // the packed data can grow a little
+            let bad = (start < file_end + 0x100 && code > 0x0801) || code + len / 6 + 0x80 > p || (start < 0xe000 && code > 0xd000) || end > 0x10000;
+            let text = |x: u16| (0x07c0..0x07e8).contains(&x);
+            if bad || runs.0.iter().any(|(x, d)| !text(*x) && (*x as u32) < end && *x as u32 + d.len() as u32 > start) {
+                continue;
+            }
+            let d = &m.ram[start as usize..end as usize - 2];
+            let c = tiny::compress(d);
+            let (check, lead) = tiny::decompress(&c);
+            if check == d && c.len() as u32 + tables + need <= len && lead <= (len as i64 - c.len() as i64) {
+                out.push(Place { start, end, code: need, packed: c });
             }
         }
-        run = 0;
+        // small areas first, inside a size the best packed one
+        if out.len() >= 6 {
+            break;
+        }
     }
-    None
+    out.sort_by_key(|l| (l.end - l.start, l.packed.len()));
+    out.truncate(8);
+    out
+}
+
+/// Position and code of the last routine (only with a borrowed area), and all
+/// low memory values. Returns address and the label where the program starts.
+fn finish_at(m: &Snapshot, entry: Entry, low: bool, place: Option<&Place>, segs: &[(u32, u32)], runs: &mut Runs) -> Result<Option<(u32, u16)>, String> {
+    let Some(l) = place else {
+        low_memory(m, entry, low, (0, 0), runs);
+        return Ok(None);
+    };
+    let wait = l.end - l.packed.len() as u32;
+    let len = asm::assemble(&finish_source(m, entry, 0x0334, wait, l, None), &|_| None)?.single()?.1.len() as u32;
+    let mut probe = Runs(Vec::new());
+    low_memory(m, entry, low, (0, 0), &mut probe);
+    let used = |a: u32| {
+        probe.0.iter().chain(&runs.0).any(|(x, d)| (*x as u32) < a + len && *x as u32 + d.len() as u32 > a) || segs.iter().any(|s| s.0 < a + len && a < s.1) || (l.start < a + len && a < l.end)
+    };
+    // directly below the stack, or in page 2/3
+    let sp = if entry == Entry::Basic { 0xf6 } else { m.r.sp as u32 };
+    let stack = (0x100 + sp).saturating_sub(6 + len);
+    let mut pad = None;
+    let at = if stack >= 0x100 && !used(stack) {
+        stack
+    } else if let Some(a) = (0x0334..0x0400u32).chain(0x0200..0x0300).find(|&a| (a & 0xff) + len <= 0x100 && !used(a) && !(a <= PAL as u32 && a + len > PAL as u32)) {
+        a
+    } else if let Some((a, k)) = (0x0200..0x0300u32 - len).filter(|a| !used(*a)).find_map(|a| {
+        // the flag stays free in the middle of the routine
+        (0..=8).flat_map(|k| (0..5).map(move |n| (k, n))).find(|&k| {
+            let x = asm::assemble(&finish_source(m, entry, a, wait, l, Some(k)), &|_| None);
+            x.map_or(false, |x| x.sym("ptf").map_or(false, |f| f as usize == PAL) && x.single().map_or(false, |c| a + c.1.len() as u32 <= 0x0300))
+        }).map(|k| (a, k))
+    }) {
+        pad = Some(k);
+        a
+    } else if stack >= 0x100 {
+        // marks below the stack pointer are given up
+        stack
+    } else {
+        return Err("Kein Platz für die letzte Routine / no room for the last routine".into());
+    };
+    low_memory(m, entry, low, (at as usize, (at + len + pad.map_or(0, |p| p.1 as u32 + 4)) as usize), runs);
+    let a = asm::assemble(&finish_source(m, entry, at, wait, l, pad), &|_| None)?;
+    let go = a.sym("fr_go")?;
+    runs.0.push(a.single()?);
+    Ok(Some((at, go)))
 }
 
 /// Start the new PRG in the emulator and compare memory and registers.

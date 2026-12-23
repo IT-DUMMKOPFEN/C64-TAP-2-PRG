@@ -477,3 +477,69 @@ fn cheat_search_and_menu() {
         assert!(m.r.pc >= 0xa000 || (0x080d..0x0900).contains(&m.r.pc), "game runs");
     }
 }
+
+/// BASIC program that loads two parts; variables survive each LOAD. Then a
+/// second kind: LOAD commands printed on the screen, RETURN from the
+/// keyboard buffer.
+#[test]
+fn basic_loaders_with_several_parts() {
+    fn basic(lines: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut d: Vec<u8> = vec![];
+        for (n, l) in lines {
+            let next = 0x0801 + d.len() as u16 + 5 + l.len() as u16;
+            d.extend(next.to_le_bytes());
+            d.extend(n.to_le_bytes());
+            d.extend(*l);
+            d.push(0);
+        }
+        d.extend([0, 0]);
+        d
+    }
+    let part = |seed| noise(0x0800, seed);
+    let mut code = part(3);
+    // a jump and a small game loop
+    code[..6].copy_from_slice(&[0xee, 0x20, 0xd0, 0x4c, 0x00, 0x90]);
+
+    // 10 A=A+1 : 20 IF A=1 THEN LOAD"P1",1,1 : 30 IF A=2 THEN LOAD"P2",1,1 : 40 SYS 9*4096
+    let boot = basic(&[
+        (10, b"A\xb2A\xaa1"),
+        (20, b"\x8b A\xb21 \xa7 \x93\"P1\",1,1"),
+        (30, b"\x8b A\xb22 \xa7 \x93\"P2\",1,1"),
+        (40, b"\x81 I\xb21 \xa4 20:\x82:\x9e 9\xac4096"),
+    ]);
+    // print"{clr}{down}{down}{down}load"p1",1,1" ... , 5 RETURNs
+    let q = b"\xc7(34)";
+    let line = |down: usize, name: &[u8]| {
+        let mut l = b"\x99\"".to_vec();
+        l.extend(vec![0x11; down]);
+        l.extend(b"LOAD\"");
+        l.extend(q);
+        l.extend(b"\"");
+        l.extend(name);
+        l.extend(b"\"");
+        l.extend(q);
+        l.extend(b"\",1,1\"");
+        l
+    };
+    let (a, b) = (line(2, b"P1"), line(5, b"P2"));
+    let boot2 = basic(&[
+        (10, b"\x99\"\x93\";"),
+        (20, &a),
+        (30, &b),
+        (40, b"\x99\"\x11\x11\x11\x11\x11SYS36864\""),
+        (50, b"\x99\"\x13\";:\x97198,3:\x81I\xb2631\xa4 633:\x97I,13:\x82"),
+    ]);
+    for boot in [boot, boot2] {
+        let mut w = Writer::default();
+        w.file(1, 0x0801, "BOOT", &boot, None);
+        w.file(3, 0x8000, "P1", &part(9), None);
+        w.file(3, 0x9000, "P2", &code, None);
+        let r = analyze(&w.tap(), &mut |_| {}).unwrap();
+        assert_eq!(r.programs.len(), 1, "one program out of three files");
+        let p = &r.programs[0];
+        assert_eq!((p.status, p.entry), (Status::Built, Some(0x9000)));
+        let ram = run_prg(&p.prg, 0x9000);
+        assert_eq!(ram[0x8000..0x8800], part(9)[..]);
+        assert_eq!(ram[0x9000..0x9800], code[..]);
+    }
+}

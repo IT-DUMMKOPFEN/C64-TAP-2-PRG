@@ -151,7 +151,17 @@ pub fn call(m: &mut Machine, pc: u16) {
             m.r.a = m.ram[0x90];
             m.rts()
         }
-        0xffbf..=0xffbf => m.rts(),
+        0xf34a => {
+            // OPEN: there is no drive or printer
+            if m.ram[0xba] >= 4 {
+                m.ram[0x90] = 0x80;
+                m.r.a = 5;
+                carry(m, true);
+            } else {
+                carry(m, false);
+            }
+            m.rts()
+        }
         0xff81 | 0xff5b | 0xe518 => {
             for a in 0x0400..0x07e8 {
                 m.ram[a] = 0x20;
@@ -258,6 +268,21 @@ pub fn call(m: &mut Machine, pc: u16) {
             read_block(m)
         }
         0xf84a..=0xf874 => read_block(m),
+        0xf8e1 => {
+            // back from the first STOP check: the block arrives, next check
+            if let Some(l) = m.loads.last().copied() {
+                let blocks = m.blocks;
+                for (k, v) in blocks[l.data].data.iter().enumerate() {
+                    let a = l.start.wrapping_add(k as u16);
+                    if a >= 0x0334 && a < l.end {
+                        m.ram[a as usize] = *v;
+                    }
+                }
+            }
+            m.push(0xa4);
+            m.push(0x7a);
+            via(m, 0x0328)
+        }
         0xfb8e => {
             m.ram[0xad] = m.ram[0xc2];
             m.ram[0xac] = m.ram[0xc1];
@@ -282,12 +307,22 @@ pub fn call(m: &mut Machine, pc: u16) {
             m.pull();
             newstt(m)
         }
-        0xa7ae | 0xa7b1 | 0xa7e4 | 0xa7e7 | 0xa7ea | 0xa7ed => {
+        0xa7ae | 0xa7b1 | 0xa7e4 | 0xa7e7 | 0xa7ea => {
             if m.peek16(0x7a) == m.peek16(0x2b).wrapping_sub(1) {
                 m.run_event = Some((m.cyc, m.peek16(0x2d)));
             }
             newstt(m)
         }
+        0xa7e1 => {
+            // own routine for BASIC statements
+            let t = m.peek16(0x0308);
+            if m.wrote[0x0308] != 0 && t != 0xa7e4 && t != 0 && !(0xa000..=0xffff).contains(&t) {
+                m.r.pc = t;
+            } else {
+                newstt(m)
+            }
+        }
+        0xa7ed => crate::basic::single(m),
         0xa871 => {
             run(m);
         }
@@ -296,16 +331,27 @@ pub fn call(m: &mut Machine, pc: u16) {
             m.poke16(0x7a, a);
             m.rts()
         }
-        0xa474 | 0xa47b | 0xa480 | 0xa483 | 0xa437 | 0xe386 | 0xe37b | 0xe38b => basic_ready(m),
+        0xa474 | 0xa47b | 0xa480 | 0xa483 | 0xa437 | 0xe386 | 0xe37b | 0xe37e | 0xe38b => basic_ready(m),
         0xe394 => {
             // BASIC cold start keeps the keyboard buffer
             m.default_vectors();
             m.poke16(0x2b, 0x0801);
             basic_ready(m)
         }
+        0xe175 => {
+            // back from an own LOAD routine: the program starts again
+            if !autostart(m) {
+                restart(m);
+            }
+        }
         0xe168 | 0xe16f => load(m, true),
         _ => {
             // text output, clear, relink, ... -> nothing to do
+            if matches!(pc, 0xf1ca | 0xe716) {
+                let c = m.r.a;
+                crate::basic::put(m, c);
+                carry(m, false);
+            }
             if !matches!(pc, 0xf1ca | 0xe716 | 0xab1e | 0xa533 | 0xa642 | 0xa644 | 0xa65e | 0xa660 | 0xa663 | 0xe68e | 0xffff) {
                 let n = format!("${:04X}", pc);
                 if !m.notes.contains(&n) && m.notes.len() < 50 {
@@ -380,7 +426,7 @@ fn store(m: &mut Machine, header: usize, i: usize, s: u16, e: u16) {
     m.ram[0xc0] = 1;
     m.last_active = m.cyc;
     m.last_active_pos = m.pos;
-    m.loads.push(LoadInfo { header, data: i, start: s, end: e, ok: b.ok && b.data.len() >= want });
+    m.loads.push(LoadInfo { header, data: i, start: s, end: e, ok: b.ok });
 }
 
 /// LOAD from tape. `basic`: called by the BASIC command.
@@ -399,6 +445,8 @@ fn load(m: &mut Machine, basic: bool) {
     };
     let _ = d;
     header_to_buffer(m, h);
+    crate::basic::say(m, b"\rFOUND ");
+    crate::basic::say(m, &hd.name);
     let len = hd.end.wrapping_sub(hd.start);
     let relocate = hd.kind == 1 && m.ram[0xb9] == 0;
     let s = if relocate { if basic { m.peek16(0x2b) } else { m.peek16(0xc3) } } else { hd.start };
@@ -435,11 +483,31 @@ fn autostart(m: &mut Machine) -> bool {
         m.push(0xa4);
         m.push(0x7a); // returns to $A47B
     };
+    // $029F: IRQ vector that the KERNAL puts back at the end of LOAD
+    let irq = m.peek16(0x029f);
+    if m.wrote[0x029f] & W_LOAD != 0 && m.wrote[0x02a0] & W_LOAD != 0 && (0x0100..0xa000).contains(&irq) {
+        m.wrote[0x029f] &= !W_LOAD;
+        m.poke16(0x0314, irq);
+        sentinel(m);
+        // same stack as in a real interrupt
+        for v in [0xf8, 0xbe, 0x20, m.r.a, m.r.x, m.r.y] {
+            m.push(v);
+        }
+        m.r.p |= crate::cpu::I;
+        m.r.pc = irq;
+        return true;
+    }
     for (v, d) in [(0x0328u16, 0xf6edu16), (0x0326, 0xf1ca), (0x0302, 0xa483), (0x0300, 0xe38b), (0x0324, 0xf157), (0x0314, 0xea31)] {
         let t = m.peek16(v);
         let changed = m.wrote[v as usize] & W_LOAD != 0;
         if t != d && changed && !(t >= 0xe000 || (0xa000..0xc000).contains(&t)) {
-            sentinel(m);
+            if v == 0x0328 {
+                // STOP is polled all the time while the tape is read
+                m.push(0xf8);
+                m.push(0xe0);
+            } else {
+                sentinel(m);
+            }
             m.wrote[v as usize] &= !W_LOAD;
             m.r.pc = t;
             return true;
@@ -466,23 +534,33 @@ fn direct_load(m: &mut Machine, then_run: bool) {
     if autostart(m) {
         return;
     }
+    crate::basic::say(m, b"\rLOADING\rREADY.\r");
     let l = m.loads.last().unwrap();
     if then_run && l.start == 0x0801 {
+        crate::basic::say(m, b"RUN:\r");
         run(m);
     } else {
         m.halt = Some(Halt::Ready);
     }
 }
 
-fn run(m: &mut Machine) {
+pub fn run(m: &mut Machine) {
+    crate::basic::clear(m);
     let t = m.peek16(0x2b).wrapping_sub(1);
     m.poke16(0x7a, t);
     m.r.sp = 0xf6;
     m.run_event = Some((m.cyc, m.peek16(0x2d)));
-    newstt(m);
+    m.r.pc = 0xa7e1;
 }
 
-/// READY prompt: vectors, then whatever is in the keyboard buffer.
+/// READY prompt.
+pub fn ready(m: &mut Machine) {
+    crate::basic::say(m, b"\rREADY.\r");
+    m.r.sp = 0xf6;
+    basic_ready(m)
+}
+
+/// Input loop: vectors, then whatever is in the keyboard buffer.
 fn basic_ready(m: &mut Machine) {
     if autostart(m) {
         return;
@@ -493,32 +571,41 @@ fn basic_ready(m: &mut Machine) {
         return;
     }
     let n = (m.ram[0xc6] as usize).min(10);
-    let keys: Vec<u8> = m.ram[0x277..0x277 + n].to_vec();
+    let mut keys: Vec<u8> = m.ram[0x277..0x277 + n].to_vec();
     m.ram[0xc6] = 0;
     m.r.sp = 0xf6;
-    let text: String = keys.iter().map(|&c| if c >= 0xc1 && c <= 0xda { (c - 0x80) as char } else { c as char }).collect();
-    let up = text.to_uppercase();
-    let screen_cr = !keys.is_empty() && keys.iter().all(|c| *c == 13 || *c == 0x13 || *c == 0x91);
-    if keys.contains(&0x83) || (up.starts_with('L') && up.contains('\r')) {
-        let runs = keys.contains(&0x83) || up.contains("R");
-        direct_load(m, runs);
-    } else if up.starts_with('R') {
-        run(m);
-    } else if up.starts_with("SYS") {
-        let a: String = up.chars().filter(|c| c.is_ascii_digit()).collect();
-        match a.parse::<u16>() {
-            Ok(a) => sys(m, a),
-            _ => m.halt = Some(Halt::Ready),
-        }
-    } else if screen_cr {
-        // RETURN over a line the program printed: practically always LOAD/RUN
-        direct_load(m, true);
-    } else {
-        m.halt = Some(Halt::Ready);
+    if keys.contains(&0x83) {
+        keys = b"LOAD\rRUN\r".to_vec();
     }
+    // type until RETURN; the rest stays in the buffer
+    let mut line = vec![];
+    while !keys.is_empty() {
+        let k = keys.remove(0);
+        if k == 13 {
+            m.ram[0x277..0x277 + keys.len()].copy_from_slice(&keys);
+            m.ram[0xc6] = keys.len() as u8;
+            if line.is_empty() {
+                line = crate::basic::screen_line(m);
+            } else {
+                crate::basic::put(m, 13);
+            }
+            if line.is_empty() {
+                return basic_ready(m);
+            }
+            crate::basic::direct(m, &line);
+            m.r.pc = 0xa7e1;
+            return;
+        }
+        if matches!(k, 0x20..=0x7f | 0xa0..=0xff) {
+            line.push(k);
+        } else {
+            crate::basic::put(m, k);
+        }
+    }
+    m.halt = Some(Halt::Ready);
 }
 
-fn sys(m: &mut Machine, a: u16) {
+pub fn sys(m: &mut Machine, a: u16) {
     m.push(0xa7);
     m.push(0xe9);
     m.push(0xe1);
@@ -526,160 +613,67 @@ fn sys(m: &mut Machine, a: u16) {
     m.set_port(m.ram[1] | 7);
     m.r.a = 0;
     m.r.pc = a;
+    m.jumped = true;
+    // number of the SYS as it stays in the zero page
+    let [lo, hi] = a.to_le_bytes();
+    // second number: without the last digit, as a floating point value
+    let ten = (a / 10 * 10).max(1);
+    let [mlo, mhi] = (ten << ten.leading_zeros()).to_le_bytes();
+    for (z, v) in [(0x69, 0x90 - ten.leading_zeros() as u8), (0x6a, mhi), (0x6b, mlo), (0x6c, 0), (0x6d, 0), (0x6e, 0), (0x6f, 0), (0x70, 0), (0x71, 0x06), (0x72, 0xa3)] {
+        m.ram[z] = v;
+        m.wrote[z] |= 1;
+    }
+    for (z, v) in [(0x14, lo), (0x15, hi), (0x61, 0x90 - a.leading_zeros() as u8), (0x62, 0), (0x63, 0), (0x64, hi), (0x65, lo), (0x66, 0)] {
+        m.ram[z] = v;
+        m.wrote[z] |= 1;
+    }
     m.r.p &= !crate::cpu::I;
 }
 
-/// Tiny BASIC: follows SYS, LOAD, POKE and simple GOTOs.
+/// Go on with the BASIC program at $7A.
 fn newstt(m: &mut Machine) {
-    let mut p = m.peek16(0x7a);
-    let mut guard = 0;
-    loop {
-        guard += 1;
-        if guard > 5000 {
-            m.halt = Some(Halt::BasicProgram);
-            return;
-        }
-        let c = m.ram[p as usize];
-        if c == 0 {
-            // next line
-            if m.peek16(p.wrapping_add(1)) >> 8 == 0 {
-                m.poke16(0x7a, p);
-                basic_ready(m);
-                return;
-            }
-            p = p.wrapping_add(5);
-        } else if c == b':' {
-            p = p.wrapping_add(1);
-        }
-        while m.ram[p as usize] == b' ' {
-            p = p.wrapping_add(1);
-        }
-        let tok = m.ram[p as usize];
-        // statement text
-        let mut e = p;
-        let mut q = false;
-        while m.ram[e as usize] != 0 && (q || m.ram[e as usize] != b':') {
-            q ^= m.ram[e as usize] == b'"';
-            e = e.wrapping_add(1);
-            if e.wrapping_sub(p) > 255 {
-                break;
-            }
-        }
-        let args: Vec<u8> = (1..e.wrapping_sub(p).max(1)).map(|i| m.ram[p.wrapping_add(i) as usize]).collect();
-        match tok {
-            0x9e => {
-                m.poke16(0x7a, e);
-                match number(&args, m) {
-                    Some(a) => sys(m, a),
-                    None => m.halt = Some(Halt::BasicProgram),
-                }
-                return;
-            }
-            0x97 => {
-                let mut it = args.split(|c| *c == b',');
-                if let (Some(a), Some(v)) = (it.next().and_then(|x| number(x, m)), it.next().and_then(|x| number(x, m))) {
-                    m.write(a, v as u8);
-                }
-            }
-            0x93 => {
-                let s: String = args.iter().map(|c| *c as char).collect();
-                let abs = s.split(',').nth(2).map_or(false, |x| x.trim() == "1");
-                m.ram[0xb9] = abs as u8;
-                m.ram[0xb7] = 0;
-                let old = m.peek16(0x2d);
-                load(m, true);
-                if m.halt.is_some() {
-                    return;
-                }
-                if autostart(m) {
-                    return;
-                }
-                // program LOAD keeps the end pointer and restarts at the first line
-                if m.loads.last().map_or(true, |l| l.start != 0x0801) {
-                    m.poke16(0x2d, old);
-                }
-                run(m);
-                return;
-            }
-            0x8a => {
-                run(m);
-                return;
-            }
-            0x80 | 0x90 => {
-                m.halt = Some(Halt::Ready);
-                return;
-            }
-            // GOTO, GOSUB, IF, FOR, INPUT, GET, NEXT, ON: a real program
-            0x89 | 0x8d | 0x8b | 0x81 | 0x82 | 0x85 | 0xa1 | 0x91 => {
-                // still look for a SYS on the next lines
-                let end = m.peek16(0x2d);
-                let mut a = p;
-                while a < end && m.ram[a as usize] != 0x9e {
-                    a += 1;
-                }
-                let simple = end.wrapping_sub(0x0801) < 600 && a < end;
-                if !simple {
-                    m.halt = Some(Halt::BasicProgram);
-                    return;
-                }
-                if tok == 0x8b {
-                    // IF A=0 THEN A=1:LOAD...  -> take it once, skip it after the LOAD
-                    let mut then = 0;
-                    let mut has_load = false;
-                    e = p.wrapping_add(1);
-                    while m.ram[e as usize] != 0 {
-                        if m.ram[e as usize] == 0xa7 && then == 0 {
-                            then = e;
-                        }
-                        has_load |= m.ram[e as usize] == 0x93;
-                        e = e.wrapping_add(1);
-                    }
-                    if has_load && then != 0 && !m.ifs.contains(&p) {
-                        m.ifs.push(p);
-                        // the token after THEN becomes a statement of its own
-                        m.ram[then as usize] = b':';
-                        e = then;
-                    }
-                }
-            }
-            _ => {}
-        }
-        p = e;
-    }
+    m.jumped = false;
+    let _ = PAL_HZ;
+    crate::basic::statement(m)
 }
 
-/// Decimal number, optionally with + - * and PEEK-free.
-fn number(t: &[u8], _m: &Machine) -> Option<u16> {
-    let s: Vec<u8> = t.iter().copied().filter(|c| !matches!(c, b' ' | b'(' | b')')).collect();
-    let mut total: i64 = 0;
-    let mut sign = 1i64;
-    let mut prod: i64 = 1;
-    let mut num = String::new();
-    let mut any = false;
-    for c in s.iter().chain(std::iter::once(&0xaau8)) {
-        match c {
-            b'0'..=b'9' => num.push(*c as char),
-            0xaa | 0xab | 0xac | b'+' | b'-' | b'*' => {
-                if num.is_empty() {
-                    return None;
-                }
-                prod *= num.parse::<i64>().ok()?;
-                num.clear();
-                any = true;
-                if matches!(c, 0xac | b'*') {
-                    continue;
-                }
-                total += sign * prod;
-                prod = 1;
-                sign = if matches!(c, 0xab | b'-') { -1 } else { 1 };
-            }
-            _ => return None,
-        }
+/// LOAD as a BASIC statement (name and numbers are already set).
+pub fn basic_load(m: &mut Machine, direct: bool) {
+    let vec = m.peek16(0x0330);
+    if vec != 0xf4a5 && !(0xa000..=0xffff).contains(&vec) {
+        // the program brought its own LOAD routine
+        let a = m.peek16(0x2b);
+        m.poke16(0xc3, a);
+        m.push(0xe1);
+        m.push(0x74); // LOAD returns to $E175
+        m.ram[0x93] = 0;
+        m.r.a = 0;
+        m.r.x = a as u8;
+        m.r.y = (a >> 8) as u8;
+        m.r.pc = vec;
+        return;
     }
-    let _ = PAL_HZ;
-    if any && (0..65536).contains(&total) {
-        Some(total as u16)
-    } else {
-        None
+    let old = m.peek16(0x2d);
+    load(m, true);
+    if m.halt.is_some() || autostart(m) {
+        return;
     }
+    if direct {
+        ready(m);
+        return;
+    }
+    // program LOAD keeps the end pointer and restarts at the first line
+    if m.loads.last().map_or(true, |l| l.start != 0x0801) {
+        m.poke16(0x2d, old);
+    }
+    restart(m);
+}
+
+fn restart(m: &mut Machine) {
+    let t = m.peek16(0x2b).wrapping_sub(1);
+    m.poke16(0x7a, t);
+    m.r.sp = 0xf6;
+    m.run_event = Some((m.cyc, m.peek16(0x2d)));
+    crate::basic::restart(m);
+    m.r.pc = 0xa7e1;
 }

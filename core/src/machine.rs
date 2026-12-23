@@ -26,6 +26,9 @@ pub struct Cia {
     pub port: [u8; 2],
     pub ddr: [u8; 2],
     pub tod: [u8; 4],
+    /// serial port: underflows of timer A until the byte is sent
+    serial: u8,
+    sdr: u8,
 }
 
 impl Cia {
@@ -41,6 +44,8 @@ impl Cia {
             port: [0; 2],
             ddr: [0; 2],
             tod: [0; 4],
+            serial: 0,
+            sdr: 0,
         }
     }
     pub fn irq(&self) -> bool {
@@ -48,7 +53,8 @@ impl Cia {
     }
     fn timer(&self, t: usize, now: u64) -> u16 {
         if self.run[t] && self.under[t] != u64::MAX {
-            self.under[t].saturating_sub(now) as u16
+            // the value 0 is never seen, the latch value appears twice
+            (self.under[t].saturating_sub(now) as u32).min(self.latch[t].max(self.val[t]) as u32) as u16
         } else {
             self.val[t]
         }
@@ -65,6 +71,12 @@ impl Cia {
     }
     fn underflow(&mut self, t: usize) {
         self.icr |= 1 << t;
+        if t == 0 && self.serial > 0 && self.cr[0] & 0x40 != 0 {
+            self.serial -= 1;
+            if self.serial == 0 {
+                self.icr |= 8;
+            }
+        }
         if self.cr[t] & 8 != 0 {
             self.run[t] = false;
             self.cr[t] &= !1;
@@ -107,6 +119,12 @@ impl Cia {
                 }
             }
             8..=11 => self.tod[r as usize - 8] = v,
+            12 => {
+                self.sdr = v;
+                if self.cr[0] & 0x40 != 0 {
+                    self.serial = 16;
+                }
+            }
             13 => {
                 if v & 0x80 != 0 {
                     self.mask |= v & 0x1f
@@ -120,7 +138,7 @@ impl Cia {
                 self.val[t] = if v & 0x10 != 0 { self.latch[t] } else { cur };
                 self.cr[t] = v & !0x10;
                 self.run[t] = v & 1 != 0;
-                self.under[t] = if self.run[t] && self.counts_cycles(t) { now + self.val[t] as u64 + 2 } else { u64::MAX };
+                self.under[t] = if self.run[t] && self.counts_cycles(t) { now + self.val[t] as u64 + 3 } else { u64::MAX };
             }
             _ => {}
         }
@@ -132,6 +150,7 @@ impl Cia {
             5 => (self.timer(0, now) >> 8) as u8,
             6 => self.timer(1, now) as u8,
             7 => (self.timer(1, now) >> 8) as u8,
+            12 => self.sdr,
             8 => ((now / (PAL_HZ / 10)) % 10) as u8,
             9 => {
                 let s = (now / PAL_HZ) % 60;
@@ -151,6 +170,12 @@ impl Cia {
             _ => 0xff,
         }
     }
+}
+
+/// The character ROM is not included: a mark instead of its content. The
+/// finished PRG copies the real bytes in the C64.
+pub fn char_byte(a: u16) -> u8 {
+    a as u8 ^ (a >> 8) as u8
 }
 
 /// Why the machine stopped by itself.
@@ -202,6 +227,10 @@ pub struct Machine<'a> {
     pub jumped: bool,
     pub halt: Option<Halt>,
     pub booted: bool,
+    pub basic: crate::basic::Basic,
+    /// character ROM address that was just read, and where such bytes went
+    char_read: u16,
+    pub chars: std::collections::BTreeMap<u16, u16>,
     /// key/fire "pressed" at the moment
     pub press: bool,
     /// joystick lines of both ports (bit 0-4: up, down, left, right, fire)
@@ -222,6 +251,8 @@ pub struct Machine<'a> {
     pub blocks: &'a [Block],
     pub pos: usize,
     motor: bool,
+    /// the motor keeps turning for a moment after it was switched off
+    motor_off_at: u64,
     tape_left: u64,
     tape_at: u64,
     flag_at: u64,
@@ -236,11 +267,10 @@ pub struct Machine<'a> {
     pub notes: Vec<String>,
     pub basic_end: u16,
     /// IF lines with LOAD that were already taken
-    pub ifs: Vec<u16>,
     pub run_event: Option<(u64, u16)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct LoadInfo {
     pub header: usize,
     pub data: usize,
@@ -274,6 +304,9 @@ impl<'a> Machine<'a> {
             jumped: false,
             halt: None,
             booted: false,
+            basic: Default::default(),
+            char_read: 0,
+            chars: Default::default(),
             press: false,
             joy: 0,
             key: None,
@@ -286,6 +319,7 @@ impl<'a> Machine<'a> {
             blocks,
             pos,
             motor: false,
+            motor_off_at: u64::MAX,
             tape_left: tap.pulses.get(pos).copied().unwrap_or(0) as u64,
             tape_at: u64::MAX,
             flag_at: 0,
@@ -297,7 +331,6 @@ impl<'a> Machine<'a> {
             loads: Vec::new(),
             notes: Vec::new(),
             basic_end: 0x0803,
-            ifs: Vec::new(),
             run_event: None,
         };
         m.boot();
@@ -310,6 +343,12 @@ impl<'a> Machine<'a> {
             m.ram[a as usize] = v as u8;
             m.ram[a as usize + 1] = (v >> 8) as u8;
         };
+        // RAM pattern after power-on; some loaders check for it because
+        // freezer cartridges leave empty memory behind
+        for a in 0x0800..0x10000 {
+            self.ram[a] = if a & 0x40 != 0 { 0xff } else { 0 };
+        }
+        self.ram[0x0800..0x0804].fill(0);
         self.ram[0] = 0x2f;
         self.ram[1] = 0x37;
         for (a, v) in [
@@ -320,9 +359,10 @@ impl<'a> Machine<'a> {
             (0x2d, 0x0803),
             (0x2f, 0x0803),
             (0x31, 0x0803),
-            (0x33, 0xa000),
             (0x37, 0xa000),
             (0x7a, 0x0800),
+            (0x33, 0xa000),
+            (0x41, 0x0800),
             (0xb2, 0x033c),
             (0xd1, 0x0400),
             (0xf3, 0xd800),
@@ -332,12 +372,16 @@ impl<'a> Machine<'a> {
         ] {
             w(self, a, v);
         }
-        for (a, v) in [(0x9a, 3), (0x9d, 0x80), (0xba, 1), (0xc5, 0x40), (0xcb, 0x40), (0xd5, 0x27), (0xcd, 0x14), (0x286, 0x0e), (0x288, 4), (0x289, 10), (0x28b, 4), (0x28c, 0x10), (0x2a6, 1)] {
+        for (a, v) in [(0x07, 0x22), (0x0b, 0x4c), (0x16, 0x19), (0x8b, 0x80), (0x8c, 0x4f), (0x8d, 0xc7), (0x8e, 0x52), (0x8f, 0x58), (0x91, 0xff), (0x53, 3), (0x54, 0x4c), (0x9a, 3), (0x9d, 0x80), (0xba, 1), (0xc5, 0x40), (0xcb, 0x40), (0xd5, 0x27), (0xcd, 0x14), (0x286, 0x0e), (0x288, 4), (0x289, 10), (0x28b, 4), (0x28c, 0x10), (0x2a6, 1)] {
             self.ram[a] = v;
         }
         for k in 0..26 {
             self.ram[0xd9 + k] = 0x84 + (k * 40 / 256) as u8;
         }
+        // USR vector: JMP $B248
+        self.ram[0x0310..0x0313].copy_from_slice(&[0x4c, 0x48, 0xb2]);
+        // number buffer: "38911" from the start message
+        self.ram[0x0100..0x010b].copy_from_slice(&[0x33, 0x38, 0x39, 0x31, 0x31, 0, 0x30, 0x30, 0x30, 0x30, 0x30]);
         self.default_vectors();
         for a in 0x0400..0x07e8 {
             self.ram[a] = 0x20;
@@ -433,13 +477,18 @@ impl<'a> Machine<'a> {
             self.pos += 1;
             match self.tap.pulses.get(self.pos) {
                 Some(p) => {
-                    if *p > 0xffff {
+                    // noise and pauses, no data
+                    if *p > 4000 {
                         self.hits = 0;
                     }
                     self.tape_at += *p as u64
                 }
                 None => self.tape_at = u64::MAX,
             }
+        }
+        if self.motor_off_at <= now {
+            self.motor_off_at = u64::MAX;
+            self.motor_stop();
         }
         if self.vic_line_irq_at <= now {
             self.vic_irq |= 1;
@@ -458,7 +507,7 @@ impl<'a> Machine<'a> {
         self.next_event = 0;
     }
     fn reschedule(&mut self) {
-        self.next_event = self.cia1.next().min(self.cia2.next()).min(self.tape_at).min(self.vic_line_irq_at).min(self.line_at);
+        self.next_event = self.cia1.next().min(self.cia2.next()).min(self.tape_at).min(self.motor_off_at).min(self.vic_line_irq_at).min(self.line_at);
     }
     pub fn raster(&self) -> u64 {
         (self.cyc / CYCLES_PER_LINE) % LINES
@@ -482,10 +531,27 @@ impl<'a> Machine<'a> {
 
     fn update_motor(&mut self) {
         let on = self.ram[0] & 0x20 != 0 && self.ram[1] & 0x20 == 0;
+        if on {
+            self.motor_off_at = u64::MAX;
+        }
         if on == self.motor {
             return;
         }
-        self.motor = on;
+        if !on {
+            if self.motor_off_at == u64::MAX {
+                self.motor_off_at = self.cyc + 32_000;
+                self.next_event = 0;
+            }
+            return;
+        }
+        self.motor = true;
+        self.motor_changed(true)
+    }
+    fn motor_stop(&mut self) {
+        self.motor = false;
+        self.motor_changed(false)
+    }
+    fn motor_changed(&mut self, on: bool) {
         if on {
             self.tape_at = if self.pos < self.tap.pulses.len() { self.cyc + self.tape_left.max(1) } else { u64::MAX };
         } else {
@@ -545,7 +611,8 @@ impl<'a> Machine<'a> {
                 if b & 3 == 0 {
                     self.ram[a as usize]
                 } else if b & 4 == 0 {
-                    0
+                    self.char_read = a;
+                    char_byte(a)
                 } else {
                     self.io_read(a)
                 }
@@ -647,6 +714,12 @@ impl<'a> Machine<'a> {
     #[inline]
     pub fn write(&mut self, a: u16, v: u8) {
         self.tick();
+        if self.char_read != 0 {
+            let s = std::mem::take(&mut self.char_read);
+            if a >= 0x0400 && v == char_byte(s) {
+                self.chars.insert(a, s);
+            }
+        }
         if a > 1 && a < 0xd000 {
             self.ram[a as usize] = v;
             self.wrote[a as usize] |= W_CPU;

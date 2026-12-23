@@ -106,6 +106,22 @@ struct RawBlock {
 
 /// Find all KERNAL blocks on the tape.
 pub fn kernal_blocks(p: &[u32]) -> Vec<Block> {
+    let mut v = find_blocks(p);
+    // Headers can be a little shorter than 192 bytes. They only count when
+    // the next block has exactly the announced length.
+    for i in 0..v.len().saturating_sub(1) {
+        let d = &v[i].data;
+        if v[i].ok && (21..192).contains(&d.len()) && matches!(d[0], 1 | 3) {
+            let len = u16::from_le_bytes([d[3], d[4]]).wrapping_sub(u16::from_le_bytes([d[1], d[2]]));
+            if len > 0 && v[i + 1].data.len() == len as usize {
+                v[i].data.resize(192, 0x20);
+            }
+        }
+    }
+    v
+}
+
+fn find_blocks(p: &[u32]) -> Vec<Block> {
     let mut raws: Vec<RawBlock> = Vec::new();
     let mut cur: Vec<(u8, bool)> = Vec::new();
     let mut cur_start = 0usize;
