@@ -129,6 +129,7 @@ h2 { margin: 0; font-size: 15px; color: var(--accent); }
 .drop-inner .row { display: flex; gap: 8px; }
 .drop.compact .drop-icon { display: none; }
 main > * { flex-shrink: 0; }
+.drop:not(.compact) { justify-content: center; }
 .drop.compact { padding: 8px 14px; min-height: 0; }
 .tapes { display: flex; flex-direction: column; gap: 8px; }
 .tapes .head { display: flex; justify-content: space-between; align-items: baseline; }

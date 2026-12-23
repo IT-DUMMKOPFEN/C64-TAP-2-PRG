@@ -13,6 +13,18 @@ Für Windows 11, macOS (Apple Silicon und Intel) und Linux. Oberfläche in Deuts
 2. Kurz warten.
 3. Einzeln oder alles auf einmal in einen Ordner speichern. Vorhandene Dateien werden nicht überschrieben. Das PRG wird normal geladen und mit `RUN` gestartet.
 
+## Format: PRG, Diskette, Modul
+
+- **PRG**: ein Programm, startet mit `RUN`. Level, die ein Spiel später nachlädt, sind nicht dabei.
+- **Diskette (D64)**: Programm und nachgeladene Level. Laden mit `LOAD"*",8,1` und `RUN`, das Spiel holt seine Level von Laufwerk 8. Große Spiele werden zu einer D81 (1581).
+- **Modul (CRT)**: Programm und Level als Magic-Desk-Modul. Startet beim Einschalten, die Level sind sofort da.
+
+Mehrere Programme eines Tapes passen auf eine Diskette oder in ein Modul mit Auswahlmenü.
+
+**Mehrere Seiten oder Tapes**: `Side 1/2`, `Seite A/B`, `Tape 1/2`, `Part 1/2` im Dateinamen werden erkannt und zusammengelegt. Dazu alle Seiten auf einmal in das Fenster ziehen.
+
+Für die Level sucht der eingebaute C64 die Lade-Routine im Spiel, lädt damit alle Level und ersetzt sie durch eine eigene für Diskette oder Modul. Das klappt nicht bei jedem Spiel, die App zeigt es an. Die Level kommen in der Reihenfolge des Tapes; will ein Spiel nach „Game Over“ zurückspulen, bitte neu starten.
+
 ## Packen
 
 Unter „Ausgabe“ wählst du, ob gepackt wird:
@@ -45,7 +57,8 @@ Es sind **keine Commodore-ROMs** enthalten. Die wenigen ROM-Routinen, die Loader
 
 ## Grenzen
 
-- Spiele, die später weitere Level vom Tape nachladen, werden nur bis zum Spielstart umgewandelt. Die App weist darauf hin.
+- Bei manchen Spielen wird die Routine zum Nachladen nicht erkannt. Dann fehlen die weiteren Level, die App weist darauf hin.
+- Modul und Diskette passen nicht bei jedem Spiel beide: Für die Disketten-Routine ist im Spiel manchmal kein Platz.
 - Programme, die nach dem Start eine Datendatei vom Tape lesen, laufen nicht. Auch das zeigt die App an.
 - Manche Kopierschutz-Loader können scheitern, zum Beispiel wenn sie das ROM als Schlüssel benutzen.
 - Keine C16/Plus4-Tapes.
@@ -78,7 +91,9 @@ Normal recordings are copied byte by byte; parts loaded by a BASIC program becom
 
 Drop single tapes or whole folders. With "Cheats: Yes" the built-in C64 plays each game, finds counters such as lives, checks the cheat in a second run and adds a cheat selector (keyboard or joystick 2) to the PRG. You can add your own POKEs.
 
-Limits: games that load more levels later are only converted up to the start of the game, programs that read a data file from tape do not run, and some copy protection loaders may fail.
+Output can be a PRG, a disk (D64, D81 for big games) or a cartridge (CRT, Magic Desk). Levels that a game loads later are put on the disk or cartridge, and several programs can share one. Sides or tapes of one game (`Side 1/2`, `Side A/B`, `Tape 1/2`) are recognized by the file name and joined: drop them together.
+
+Limits: the loading routine for later levels is not found in every game, programs that read a data file from tape do not run, and some copy protection loaders may fail.
 
 ---
 

@@ -7,7 +7,7 @@ const I18N = {
     tape: "Tape", programs: "Programme", save: "Speichern …", save_all: "Alle speichern …",
     seg_kernal: "normale Aufnahme (Kernal)", seg_turbo: "Turbo", seg_prog: "gefundene Programme",
     f_size: "Größe", f_length: "Spielzeit", f_version: "TAP-Version", f_pulses: "Impulse", bytes: "Bytes",
-    st_plain: "Original 1:1", st_built: "startfertiges PRG", st_raw: "Rohdaten", st_failed: "nicht umgewandelt",
+    st_plain: "Original 1:1", st_built: "startfertig", st_raw: "Rohdaten", st_failed: "nicht umgewandelt",
     ld_kernal: "Kernal-Loader", ld_turbo: "Turbo-Loader", ld_turbotape: "Turbo Tape 64",
     tape_name: "Name auf dem Tape", memory: "Speicher", start: "Start", run: "RUN",
     copy: "Sicherungskopie von Programm {n} – identisch",
@@ -62,7 +62,7 @@ const I18N = {
       <p>Das PRG wird wie jedes andere Programm geladen und mit <code>RUN</code> gestartet.</p>
       <h3>Was bedeutet …</h3>
       <p><b>Original 1:1</b> – Das Programm lag normal auf dem Tape und wurde Byte für Byte übernommen.</p>
-      <p><b>startfertiges PRG</b> – Das Programm hatte einen Turbo-Loader oder mehrere Teile. Der Original-Loader wurde ausgeführt, danach wurde der Speicher als ein einziges PRG gesichert. Es startet mit <code>RUN</code>.</p>
+      <p><b>startfertig</b> – Das Programm hatte einen Turbo-Loader oder mehrere Teile. Der Original-Loader wurde ausgeführt, danach wurde der Speicher als ein einziges PRG gesichert. Es startet mit <code>RUN</code>.</p>
       <p><b>Rohdaten</b> – Ein Datenblock ohne Start. Die Ladeadresse stimmt, den Start (<code>SYS</code>) muss man kennen.</p>
       <p><b>nicht umgewandelt</b> – Der Loader kam nicht bis zum Ende.</p>
       <h3>Format</h3>
@@ -98,7 +98,7 @@ const I18N = {
     tape: "Tape", programs: "Programs", save: "Save …", save_all: "Save all …",
     seg_kernal: "normal recording (KERNAL)", seg_turbo: "turbo", seg_prog: "programs found",
     f_size: "Size", f_length: "Playing time", f_version: "TAP version", f_pulses: "Pulses", bytes: "bytes",
-    st_plain: "original 1:1", st_built: "ready-to-run PRG", st_raw: "raw data", st_failed: "not converted",
+    st_plain: "original 1:1", st_built: "ready to run", st_raw: "raw data", st_failed: "not converted",
     ld_kernal: "KERNAL loader", ld_turbo: "Turbo loader", ld_turbotape: "Turbo Tape 64",
     tape_name: "Name on tape", memory: "Memory", start: "Start", run: "RUN",
     copy: "Backup copy of program {n} – identical",
@@ -153,7 +153,7 @@ const I18N = {
       <p>Load the PRG like any other program and start it with <code>RUN</code>.</p>
       <h3>What does it mean …</h3>
       <p><b>original 1:1</b> – The program was a normal recording and was copied byte by byte.</p>
-      <p><b>ready-to-run PRG</b> – The program used a turbo loader or several parts. The original loader was executed, then the memory was saved as one single PRG. It starts with <code>RUN</code>.</p>
+      <p><b>ready to run</b> – The program used a turbo loader or several parts. The original loader was executed, then the memory was saved as one single PRG. It starts with <code>RUN</code>.</p>
       <p><b>raw data</b> – A data block without a start. The load address is right, but you need to know the start (<code>SYS</code>).</p>
       <p><b>not converted</b> – The loader did not reach its end.</p>
       <h3>Format</h3>
