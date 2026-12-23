@@ -423,7 +423,7 @@ fn ranges(free: &[bool], ram: &[u8], entries: &[u16]) -> Vec<(u16, u16)> {
             _ => v.push((a as u16, a as u16 + 1)),
         }
     }
-    v.retain(|r| r.1 - r.0 >= 48);
+    v.retain(|r| r.1 - r.0 >= 16);
     v.sort_by_key(|r| std::cmp::Reverse(r.1 - r.0));
     v
 }

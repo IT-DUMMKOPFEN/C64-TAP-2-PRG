@@ -148,6 +148,10 @@ pub struct Snapshot {
     cia_wrote: [bool; 2],
     /// copies of the character ROM: (to, from, length)
     chars: Vec<(u16, u16, u16)>,
+    /// own code below $0400
+    own: Vec<bool>,
+    /// time of the snapshot
+    pub cyc: u64,
 }
 
 impl Snapshot {
@@ -168,6 +172,8 @@ impl Snapshot {
         chars.truncate(12);
         Snapshot {
             chars,
+            own: vec![false; 0x0400],
+            cyc: m.cyc,
             r: m.r,
             ram,
             wrote: m.wrote.clone(),
@@ -220,6 +226,9 @@ impl Snapshot {
         for (i, v) in data.iter().enumerate() {
             self.ram[a as usize + i] = *v;
             self.wrote[a as usize + i] = W_LOAD;
+            if let Some(o) = self.own.get_mut(a as usize + i) {
+                *o = true;
+            }
         }
     }
     fn peek16(&self, a: u16) -> u16 {
@@ -410,7 +419,7 @@ fn low_memory(m: &Snapshot, entry: Entry, low: bool, wipe: (usize, usize), r: &m
     if entry == Entry::Jump {
         // some programs keep marks below the stack pointer (copy protection)
         for a in 0x100..(0x100 + m.r.sp as usize).saturating_sub(5) {
-            if m.wrote[a] & W_CPU != 0 && !(wipe.0..wipe.1).contains(&a) {
+            if (m.wrote[a] & W_CPU != 0 || m.own[a]) && !(wipe.0..wipe.1).contains(&a) {
                 r.add(a as u16, m.ram[a]);
             }
         }
@@ -456,6 +465,11 @@ fn low_memory(m: &Snapshot, entry: Entry, low: bool, wipe: (usize, usize), r: &m
     }
     if x.table().len() < 120 {
         r.0.extend(x.0);
+    }
+    for a in 0x200..0x400 {
+        if m.own[a] {
+            r.add(a as u16, m.ram[a]);
+        }
     }
 }
 

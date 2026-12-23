@@ -50,7 +50,7 @@ fn pieces(medium: Medium) -> Vec<(&'static str, String)> {
     let port = if disk { 0x36 } else { 0x37 };
     // memory access with everything RAM
     let access = format!("rd\n        lda #$34\n        sta $01\n        lda ({f}),y\n        pha\n        lda #${port:02X}\n        sta $01\n        pla\n        rts\nwr\n        pha\n        lda #$34\n        sta $01\n        pla\n        sta ({d}),y\n        lda #${port:02X}\n        sta $01\n        rts\n");
-    let quiet = "        lda #$7f\n        sta $dc0d\n        sta $dd0d\n        lda $dc0d\n        lda $dd0d\n        lda #0\n        sta $d01a\n        sta $d404\n        sta $d40b\n        sta $d412\n";
+    let quiet = "        lda #$7f\n        sta $dc0d\n        sta $dd0d\n        lda $dc0d\n        lda $dd0d\n        lda #0\n        sta $d011\n        sta $d01a\n        sta $d404\n        sta $d40b\n        sta $d412\n";
     // pieces of the level file
     let segments = "sg\n        jsr get\n        beq sx\n        jsr get\n        sta @d\n        jsr get\n        sta @e\n        jsr unpack\n        jmp sg\nsx\n";
     let runs = "rn\n        jsr get\n        beq st\n        tax\n        jsr get\n        sta @d\n        jsr get\n        sta @e\nrn1\n        jsr get\n        sta (@d),y\n        inc @d\n        bne rn2\n        inc @e\nrn2\n        dex\n        bne rn1\n        beq rn\nst\n        jsr get\n        beq st1\n        jsr get\n        tax\n        txs\nst1\n        jsr get\n        beq st3\n        tax\nst2\n        jsr get\n        pha\n        dex\n        bne st2\nst3\n";
@@ -100,6 +100,29 @@ fn pieces(medium: Medium) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Which piece into which room? Smallest suitable rooms first.
+fn fit(need: &[u16], k: usize, left: &mut Vec<u16>, place: &mut [usize], tries: &mut u32) -> bool {
+    if k == need.len() {
+        return true;
+    }
+    let mut c: Vec<usize> = (0..left.len()).filter(|&i| left[i] >= need[k]).collect();
+    c.sort_by_key(|&i| left[i]);
+    c.dedup_by_key(|i| left[*i]);
+    for i in c {
+        if *tries == 0 {
+            return false;
+        }
+        *tries -= 1;
+        left[i] -= need[k];
+        place[k] = i;
+        if fit(need, k + 1, left, place, tries) {
+            return true;
+        }
+        left[i] += need[k];
+    }
+    false
+}
+
 /// Place the pieces into the free rooms.
 pub fn routine(rooms: &[(u16, u16)], medium: Medium) -> Result<Routine, String> {
     let all = pieces(medium);
@@ -115,14 +138,21 @@ pub fn routine(rooms: &[(u16, u16)], medium: Medium) -> Result<Routine, String> 
     let mut order: Vec<usize> = (0..all.len()).filter(|&i| all[i].0 != "rom").collect();
     order.sort_by_key(|&i| std::cmp::Reverse(size[i]));
     // only where the routine sees RAM while it runs
-    let ok: &[(u16, u16)] = if medium == Medium::Disk { &[(0x0200, 0xd000)] } else { &[(0x0200, 0x8000), (0xc000, 0xd000)] };
-    let mut free: Vec<(u16, u16)> = rooms.iter().flat_map(|r| ok.iter().map(move |o| (r.0.max(o.0), r.1.min(o.1)))).filter(|r| r.0 < r.1).collect();
+    let ok: &[(u16, u16)] = if medium == Medium::Disk { &[(0x0100, 0xd000)] } else { &[(0x0100, 0x8000), (0xc000, 0xd000)] };
+    let free: Vec<u16> = rooms.iter().flat_map(|r| ok.iter().map(move |o| (r.0.max(o.0), r.1.min(o.1)))).filter(|r| r.0 < r.1).flat_map(|r| [r.0, r.1]).collect();
+    let starts: Vec<u16> = free.iter().step_by(2).copied().collect();
+    let mut left: Vec<u16> = free.chunks(2).map(|r| r[1] - r[0]).collect();
+    let need: Vec<u16> = order.iter().map(|&i| size[i]).collect();
+    let mut place = vec![0; need.len()];
+    let mut tries = 200_000;
+    if !fit(&need, 0, &mut left, &mut place, &mut tries) {
+        return Err("Kein Platz für die Lade-Routine / no room for the loading routine".into());
+    }
     let mut src = consts.to_string();
-    for i in order {
-        // the smallest room that is large enough
-        let r = free.iter_mut().filter(|r| r.1 - r.0 >= size[i]).min_by_key(|r| r.1 - r.0).ok_or("Kein Platz für die Lade-Routine / no room for the loading routine")?;
-        src += &format!("* = ${:04X}\n{}", r.0, all[i].1);
-        r.0 += size[i];
+    let mut at = starts;
+    for (k, &i) in order.iter().enumerate() {
+        src += &format!("* = ${:04X}\n{}", at[place[k]], all[i].1);
+        at[place[k]] += size[i];
     }
     if let Some(p) = all.iter().find(|p| p.0 == "rom") {
         src += &format!("* = $8180\n{}", p.1);
@@ -152,6 +182,7 @@ pub fn routine(rooms: &[(u16, u16)], medium: Medium) -> Result<Routine, String> 
 pub fn file_name(level: usize) -> u8 {
     if level < 9 { b'1' + level as u8 } else { b'A' + (level - 9) as u8 }
 }
+pub const MAX_FILES: usize = 35;
 
 impl Routine {
     fn covers(&self, a: usize) -> bool {
@@ -176,7 +207,8 @@ impl Routine {
     }
 
     /// Everything that level `n` changes, as one file.
-    pub fn level(&self, l: &Levels, n: usize) -> Vec<u8> {
+    /// The second value is the position of the number of the next level.
+    pub fn level(&self, l: &Levels, n: usize) -> (Vec<u8>, usize) {
         let c: &Call = &l.calls[n];
         let m = &c.after;
         let next = l.calls.get(n + 1).map(|c| c.hook);
@@ -209,6 +241,9 @@ impl Routine {
             }
         }
         out.push(0);
+        // the next level
+        out.extend([1, self.number as u8, (self.number >> 8) as u8, self.value(n + 1)]);
+        let at = out.len() - 1;
         // zero page; what the routine itself uses goes to its save area
         for a in 2..0x100usize {
             if m.wrote[a] == 0 {
@@ -233,8 +268,6 @@ impl Routine {
                 }
             }
         }
-        // the next level
-        runs.push((self.number, self.value(n + 1)));
         // screen, colours, sound
         if m.color_wrote {
             runs.extend((0..1000).map(|i| (0xd800 + i as u16, m.color[i])));
@@ -297,7 +330,7 @@ impl Routine {
                 });
             }
         }
-        out
+        (out, at)
     }
 
     /// Cartridge banks for the level files; `first` = number of the first bank.
@@ -320,16 +353,6 @@ impl Routine {
         }
         out
     }
-    /// The bank with the code is only known when the cartridge is built.
-    pub fn set_bank(&mut self, bank: u8) {
-        for c in &mut self.code {
-            // lda #codebank / sta $de00
-            if let Some(i) = c.1.windows(5).position(|w| w[0] == 0xa9 && w[2..] == [0x8d, 0x00, 0xde] && w[1] != 0x80) {
-                c.1[i + 1] = bank;
-            }
-        }
-    }
-
     /// Run level `n` in the small C64 and compare the memory.
     pub fn check(&self, l: &Levels, n: usize, files: &[Vec<u8>]) -> Result<(), String> {
         let c = &l.calls[n];
@@ -368,8 +391,8 @@ impl Routine {
 /// Never used memory as additional room.
 pub fn holes(l: &Levels, start: &Machine) -> Vec<(u16, u16)> {
     let mut v: Vec<(u16, u16)> = Vec::new();
-    for a in 0x02a7..0xff00usize {
-        let free = !(0xd000..0xe000).contains(&a) && !(0x0300..0x0334).contains(&a) && start.wrote[a] == 0 && l.calls.iter().all(|c| c.after.wrote[a] == 0 && c.pre[a] == 0);
+    for a in 0x0100..0xff00usize {
+        let free = !(0x0259..0x02a7).contains(&a) && !(0xd000..0xe000).contains(&a) && !(0x0300..0x0334).contains(&a) && start.wrote[a] == 0 && l.calls.iter().all(|c| c.after.wrote[a] == 0 && c.pre[a] == 0);
         if !free {
             continue;
         }
@@ -378,6 +401,163 @@ pub fn holes(l: &Levels, start: &Machine) -> Vec<(u16, u16)> {
             _ => v.push((a as u16, a as u16 + 1)),
         }
     }
-    // keep a distance to used memory
-    v.iter().filter(|r| r.1 - r.0 >= 48).map(|r| if r.0 < 0x0400 { *r } else { (r.0 + 8, r.1 - 8) }).collect()
+    // keep a distance to used memory, most of all to the stack
+    v.iter()
+        .flat_map(|r| if r.0 < 0x0200 && r.1 > 0x0200 { vec![(r.0, 0x0200), (0x0200, r.1)] } else { vec![*r] })
+        .map(|r| if r.0 < 0x0200 { (r.0, r.1.saturating_sub(24)) } else if r.0 < 0x0400 || r.1 - r.0 < 64 { r } else { (r.0 + 8, r.1 - 8) })
+        .filter(|r| r.1 >= r.0 + 24)
+        .collect()
+}
+
+/// The first bank with the code is only known when the cartridge is built.
+fn set_bank(code: &mut [(u16, Vec<u8>)], bank: u8) {
+    for c in code {
+        // lda #codebank / sta $de00
+        if let Some(i) = c.1.windows(5).position(|w| w[0] == 0xa9 && w[1] != 0x80 && w[2..] == [0x8d, 0x00, 0xde]) {
+            c.1[i + 1] = bank;
+        }
+    }
+}
+
+/// Play the start of the program with and without the changes in memory.
+fn same_run(first: &Machine, code: &[(u16, Vec<u8>)], routine: u16) -> bool {
+    let changed = |a: usize| code.iter().any(|c| (c.0 as usize..c.0 as usize + c.1.len()).contains(&a));
+    let mut a = first.clone();
+    let mut b = first.clone();
+    for (at, d) in code {
+        b.ram[*at as usize..*at as usize + d.len()].copy_from_slice(d);
+    }
+    a.last_active = a.cyc;
+    b.last_active = b.cyc;
+    let end = a.cyc + 30 * PAL_HZ;
+    let mut n = 0u32;
+    while a.cyc < end && a.halt.is_none() && b.halt.is_none() {
+        // the first level is loaded
+        if b.r.pc == routine {
+            return true;
+        }
+        if a.r.pc != b.r.pc || a.cyc != b.cyc {
+            return false;
+        }
+        a.step();
+        b.step();
+        n = n.wrapping_add(1);
+        if n & 0xfff == 0 {
+            crate::levels::operate(&mut a);
+            crate::levels::operate(&mut b);
+        }
+    }
+    a.halt == b.halt && (0..0x10000).all(|i| changed(i) || a.ram[i] == b.ram[i]) && code.iter().all(|(at, d)| b.ram[*at as usize..*at as usize + d.len()] == d[..])
+}
+
+/// Levels of one game for one kind of medium.
+pub struct LevelSet {
+    routine: Routine,
+    files: Vec<(Vec<u8>, usize)>,
+    /// routine and first jump, to be written into the program
+    install: Vec<(u16, Vec<u8>)>,
+}
+
+impl LevelSet {
+    /// `first`: start of the program, `pre`: written between the start of the program and `start`.
+    pub fn new(l: &Levels, start: &Machine, first: &Machine, pre: &[u8], medium: Medium) -> Result<LevelSet, String> {
+        // memory that the program itself needs, for example after pressing fire
+        let mut pre = pre.to_vec();
+        for n in 0..=l.calls.len() {
+            let mut m = if n == 0 { first.clone() } else { l.calls[n - 1].after.clone() };
+            if n > 0 && l.calls[n - 1].ret {
+                // the game goes on where it was
+                m.r = l.calls[n - 1].before.r;
+                m.pull();
+                m.pull();
+            }
+            m.last_active = m.cyc;
+            m.wrote.fill(0);
+            m.watch();
+            let end = m.cyc + if n == 0 { 30 } else { 12 } * PAL_HZ;
+            let stop = l.calls.get(n).map(|c| c.entry);
+            let (mut k, mut off, mut still) = (0u32, false, m.cyc);
+            while m.cyc < end && m.halt.is_none() && Some(m.r.pc) != stop && m.cyc - still < 20_000 {
+                // the motor bit is also cleared for a short time to use all RAM
+                off |= !m.motor_on();
+                if !off || !m.motor_on() {
+                    still = m.cyc;
+                }
+                m.step();
+                k = k.wrapping_add(1);
+                if k & 0xfff == 0 {
+                    crate::levels::operate(&mut m);
+                }
+            }
+            pre.iter_mut().zip(m.wrote.iter().zip(&m.watched)).for_each(|(a, (b, c))| *a |= *b | *c);
+        }
+        let h = holes(l, start);
+        // only what is still there when the first level is loaded
+        let rest = |v: &[(u16, u16)], from: u16| -> Vec<(u16, u16)> {
+            v.iter().filter(|r| r.0 >= from).flat_map(|r| (r.0..r.1).collect::<Vec<_>>().split(|a| pre[*a as usize] != 0).filter(|x| x.len() >= 16).map(|x| (x[0], x[x.len() - 1] + 1)).collect::<Vec<_>>()).collect()
+        };
+        let all = [l.room.clone(), h].concat();
+        let mut last = String::new();
+        let mut best: Option<LevelSet> = None;
+        for rooms in [rest(&l.room, 0x0400), rest(&all, 0x0400), rest(&l.room, 0), rest(&all, 0)] {
+            let r = match routine(&rooms, medium) {
+                Ok(r) => r,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            // the program must run exactly as before with the new routine
+            if !same_run(first, &r.install(l, 0), r.start) {
+                last = "Das Spiel überschreibt die Lade-Routine / the game overwrites the loading routine".into();
+                continue;
+            }
+            let mut files: Vec<(Vec<u8>, usize)> = (0..l.calls.len()).map(|n| r.level(l, n)).collect();
+            let plain: Vec<Vec<u8>> = files.iter().map(|f| f.0.clone()).collect();
+            let bad = (0..files.len()).find_map(|n| r.check(l, n, &plain).err().map(|e| (n, e)));
+            if let Some((n, e)) = &bad {
+                last = e.clone();
+                files.truncate(*n);
+            }
+            if files.len() > best.as_ref().map_or(0, |b| b.files.len()) {
+                best = Some(LevelSet { install: r.install(l, 0), routine: r, files });
+            }
+            if bad.is_none() {
+                break;
+            }
+        }
+        best.ok_or(last)
+    }
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+    /// Disk: names start with number `base`.
+    pub fn disk(&self, base: usize) -> (Vec<(u16, Vec<u8>)>, Vec<(u8, Vec<u8>)>) {
+        let mut code = self.install.clone();
+        self.patch(&mut code, self.routine.number, file_name(base));
+        let files = self.files.iter().enumerate().map(|(i, (f, at))| {
+            let mut d = vec![0, 0];
+            d.extend(f);
+            d[2 + at] = file_name((base + i + 1).min(MAX_FILES - 1));
+            (file_name(base + i), d)
+        });
+        (code, files.collect())
+    }
+    /// Cartridge: `first` = number of the first bank.
+    pub fn cart(&self, first: usize) -> (Vec<(u16, Vec<u8>)>, Vec<u8>) {
+        let mut code = self.install.clone();
+        set_bank(&mut code, first as u8);
+        let files: Vec<Vec<u8>> = self.files.iter().map(|f| f.0.clone()).collect();
+        (code, self.routine.banks(&files, first))
+    }
+    fn patch(&self, code: &mut [(u16, Vec<u8>)], a: u16, v: u8) {
+        for c in code {
+            if (c.0..c.0 + c.1.len() as u16).contains(&a) {
+                c.1[(a - c.0) as usize] = v;
+            }
+        }
+    }
 }

@@ -246,6 +246,7 @@ pub struct Machine<'a> {
     /// 8 KB banks of a cartridge at $8000 and the register at $DE00
     pub cart: Option<std::sync::Arc<Vec<u8>>>,
     cart_reg: u8,
+    pub watched: Vec<u8>,
     /// normal memory below this address (not the CPU port)
     fast: u16,
     /// files on a disk: name (one character) and content; drive state
@@ -331,6 +332,7 @@ impl<'a> Machine<'a> {
             basic: Default::default(),
             cart: None,
             cart_reg: 0x80,
+            watched: vec![],
             fast: 0xa000,
             disk: None,
             drive: (0, 0, 0),
@@ -634,7 +636,16 @@ impl<'a> Machine<'a> {
         self.read_slow(a)
     }
 
+    /// Remember every address that is read from now on.
+    pub fn watch(&mut self) {
+        self.watched = vec![0; 0x10000];
+        self.fast = 0;
+    }
+
     fn read_slow(&mut self, a: u16) -> u8 {
+        if !self.watched.is_empty() && !self.rom_at(a) {
+            self.watched[a as usize] = 1;
+        }
         match a {
             0 => self.ram[0],
             1 => {
