@@ -250,7 +250,7 @@ pub struct Run {
 }
 
 pub fn play(snap: &Snapshot, entry: Entry, style: Style, seconds: u64, seed: u32, patches: &[Patch], track: Option<u16>, stop: &dyn Fn() -> bool) -> Run {
-    let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+    let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false, sides: vec![] };
     let mut m = snap.machine(&tap, entry);
     for (a, v) in patches {
         m.ram[*a as usize] = *v;

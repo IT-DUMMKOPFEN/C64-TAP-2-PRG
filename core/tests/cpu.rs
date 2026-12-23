@@ -7,7 +7,7 @@ use tap2prg_core::tap::Tap;
 fn functional_test() {
     let Ok(f) = std::env::var("KLAUS") else { return };
     let d = std::fs::read(f).unwrap();
-    let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+    let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false, sides: vec![] };
     let mut m = Machine::new(&tap, &[], 0);
     m.ram.copy_from_slice(&d);
     // flat RAM: all banks off

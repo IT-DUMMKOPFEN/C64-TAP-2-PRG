@@ -204,7 +204,7 @@ impl Snapshot {
     }
     /// C64 after LOAD of a normal file at $0801.
     pub fn from_file(prg: &[u8]) -> Snapshot {
-        let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+        let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false, sides: vec![] };
         let mut m = Machine::new(&tap, &[], 0);
         let s = u16::from_le_bytes([prg[0], prg[1]]) as usize;
         let e = s + prg.len() - 2;
@@ -1034,7 +1034,7 @@ fn finish_at(m: &Snapshot, entry: Entry, low: bool, place: Option<&Place>, segs:
 /// `cheats`: all cheats of the menu switched on (address of the answers).
 #[allow(clippy::too_many_arguments)]
 fn verify(m: &Snapshot, prg: &[u8], begin: u16, go: u16, segs: &[(u32, u32)], entry: Entry, color: bool, cheats: Option<(&Menu, u16)>) -> Result<(), String> {
-    let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+    let tap = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false, sides: vec![] };
     let mut t = Machine::new(&tap, &[], 0);
     t.ram[0x0801..0x0801 + prg.len() - 2].copy_from_slice(&prg[2..]);
     t.r.pc = begin;

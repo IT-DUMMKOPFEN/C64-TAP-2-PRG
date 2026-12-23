@@ -585,3 +585,18 @@ impl Machine<'_> {
         true
     }
 }
+
+/// Length of an instruction in bytes.
+pub fn length(op: u8) -> usize {
+    match op {
+        0x20 => 3,
+        0x00 | 0x40 | 0x60 => 1,
+        _ => match op & 15 {
+            0x8 | 0xa => 1,
+            0x9 | 0xb => 2 + (op >> 4 & 1) as usize,
+            0xc..=0xf => 3,
+            0x2 if op & 0x1f != 2 || op < 0x80 => 1,
+            _ => 2,
+        },
+    }
+}

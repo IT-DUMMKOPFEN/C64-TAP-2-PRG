@@ -11,6 +11,19 @@ pub struct Tap {
     pub time: Vec<u64>,
     /// Length in the header differs from the real file size.
     pub truncated: bool,
+    /// first pulse of every tape side after the first
+    pub sides: Vec<usize>,
+}
+
+fn times(pulses: &[u32]) -> Vec<u64> {
+    let mut time = Vec::with_capacity(pulses.len() + 1);
+    let mut t = 0u64;
+    for p in pulses {
+        time.push(t);
+        t += *p as u64;
+    }
+    time.push(t);
+    time
 }
 
 impl Tap {
@@ -48,14 +61,21 @@ impl Tap {
         if pulses.is_empty() {
             return Err("Die TAP-Datei ist leer / the TAP file is empty".into());
         }
-        let mut time = Vec::with_capacity(pulses.len() + 1);
-        let mut t = 0u64;
-        for p in &pulses {
-            time.push(t);
-            t += *p as u64;
+        Ok(Tap { version, time: times(&pulses), pulses, truncated: len != d.len() - 20, sides: vec![] })
+    }
+
+    /// Several sides or tapes of one game, one after the other.
+    pub fn join(taps: Vec<Tap>) -> Tap {
+        let mut it = taps.into_iter();
+        let mut t = it.next().unwrap();
+        for x in it {
+            t.pulses.push(3_000_000);
+            t.sides.push(t.pulses.len());
+            t.pulses.extend(x.pulses);
+            t.truncated |= x.truncated;
         }
-        time.push(t);
-        Ok(Tap { version, pulses, time, truncated: len != d.len() - 20 })
+        t.time = times(&t.pulses);
+        t
     }
 }
 

@@ -195,7 +195,7 @@ fn autostart_turbo_loader_becomes_one_prg() {
     assert_eq!((p.status, p.entry), (Status::Built, Some(0x4000)), "{:?}", p.notes);
 
     // start the finished PRG
-    let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+    let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false, sides: vec![] };
     let mut m = Machine::new(&t, &[], 0);
     m.ram[0x0801..0x0801 + p.prg.len() - 2].copy_from_slice(&p.prg[2..]);
     m.r.pc = 0x080d;
@@ -308,7 +308,7 @@ fn damaged_tapes_do_not_crash() {
 }
 
 fn run_prg(prg: &[u8], stop: u16) -> Vec<u8> {
-    let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+    let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false, sides: vec![] };
     let mut m = Machine::new(&t, &[], 0);
     m.ram[0x0801..0x0801 + prg.len() - 2].copy_from_slice(&prg[2..]);
     m.r.pc = 0x080d;
@@ -432,7 +432,7 @@ fn cheat_search_and_menu() {
         let menu = Menu { title: "Lives".into(), german: true, items: vec![("Unendlich Leben".into(), list[0].patches.clone())] };
         let x = p.render(&Options { pack, menu: Some(menu), ..Default::default() }).unwrap();
         for cheat in [false, true] {
-            let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+            let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false, sides: vec![] };
             let mut m = Machine::new(&t, &[], 0);
             m.ram[0x0801..0x0801 + x.prg.len() - 2].copy_from_slice(&x.prg[2..]);
             m.r.pc = 0x080d;
@@ -460,7 +460,7 @@ fn cheat_search_and_menu() {
             assert_eq!(m.ram[0x0c02] > 0, !cheat, "game over only without the cheat (packed {pack})");
         }
         // the same with the joystick: fire = on, up = "start", fire
-        let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false };
+        let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false, sides: vec![] };
         let mut m = Machine::new(&t, &[], 0);
         m.ram[0x0801..0x0801 + x.prg.len() - 2].copy_from_slice(&x.prg[2..]);
         m.r.pc = 0x080d;
