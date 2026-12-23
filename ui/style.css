@@ -188,6 +188,10 @@ input.text.bad { border-color: var(--err); }
 .badge.failed { background: var(--err); }
 .note { color: var(--warn); font-size: 13px; }
 .note.info { color: var(--muted); }
+.note.good { color: var(--ok); }
+.map .side { position: absolute; top: 0; bottom: 0; width: 0 !important; border-left: 2px dashed #fff; }
+.card.all { border-color: var(--ok); }
+.file-info div { white-space: pre-line; }
 .empty { color: var(--muted); }
 
 footer {

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use tap2prg_core::{analyze, cheat, Effect, Menu, Mode, Options, Program, Status};
+use tap2prg_core::{analyze_tapes, cheat, collection, group, Effect, Format, Menu, Mode, Options, Program, Status};
 use tauri::{Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -19,12 +19,15 @@ struct AppState {
 #[derive(Default)]
 struct Tape {
     programs: Arc<Vec<Program>>,
-    prgs: Vec<Vec<u8>>,
+    /// finished files and their extensions; the last one: all together
+    prgs: Vec<(Vec<u8>, &'static str)>,
 }
 
 #[derive(Serialize)]
 struct FileOut {
-    path: String,
+    /// all sides of one game
+    paths: Vec<String>,
+    files: Vec<String>,
     name: String,
 }
 
@@ -52,6 +55,12 @@ struct PackArgs {
     effect: String,
     text: String,
     german: bool,
+    /// "prg", "disk", "cart"
+    format: String,
+    /// all programs of the tape in one file
+    together: bool,
+    title: String,
+    names: Vec<String>,
     /// one entry per program
     menus: Vec<Option<MenuArgs>>,
 }
@@ -60,6 +69,7 @@ struct PackArgs {
 #[derive(Serialize, Default)]
 struct RenderOut {
     size: usize,
+    ext: &'static str,
     packed: bool,
     notes: Vec<String>,
 }
@@ -89,16 +99,19 @@ struct ProgramOut {
     ok: bool,
     copy_of: Option<usize>,
     notes: Vec<String>,
+    /// levels that the game loads later
+    levels: usize,
+    levels_disk: bool,
+    levels_cart: bool,
 }
 
 #[derive(Serialize)]
 struct TapeOut {
-    path: String,
-    name: String,
     size: usize,
     version: u8,
     pulses: usize,
     seconds: f64,
+    sides: Vec<f64>,
     segments: Vec<SegmentOut>,
     histogram: Vec<u32>,
     programs: Vec<ProgramOut>,
@@ -164,8 +177,13 @@ async fn find_tapes(paths: Vec<String>) -> Vec<FileOut> {
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.clone()));
-    out.into_iter()
-        .map(|p| FileOut { name: p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), path: p.to_string_lossy().to_string() })
+    group::group(&out)
+        .into_iter()
+        .map(|g| FileOut {
+            name: g.name,
+            files: g.files.iter().map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).collect(),
+            paths: g.files.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+        })
         .collect()
 }
 
@@ -226,21 +244,23 @@ async fn find_cheats(app: tauri::AppHandle, state: State<'_, AppState>, id: u32,
 }
 
 #[tauri::command]
-async fn open_tap(app: tauri::AppHandle, state: State<'_, AppState>, id: u32, path: String) -> Result<TapeOut, String> {
-    let bytes = std::fs::read(&path).map_err(|e| format!("Datei kann nicht gelesen werden / cannot read file ({})", e))?;
-    let size = bytes.len();
+async fn open_tap(app: tauri::AppHandle, state: State<'_, AppState>, id: u32, name: String, paths: Vec<String>) -> Result<TapeOut, String> {
+    let mut bytes = Vec::new();
+    for p in &paths {
+        bytes.push(std::fs::read(p).map_err(|e| format!("Datei kann nicht gelesen werden / cannot read file ({})", e))?);
+    }
+    let size = bytes.iter().map(|b| b.len()).sum();
     let handle = app.clone();
     let info = tauri::async_runtime::spawn_blocking(move || {
-        analyze(&bytes, &mut |p| {
+        let files: Vec<&[u8]> = bytes.iter().map(|b| &b[..]).collect();
+        analyze_tapes(&files, &mut |p| {
             let _ = handle.emit("progress", p);
         })
     })
     .await
     .map_err(|_| "Interner Fehler bei der Analyse / internal error while analysing".to_string())??;
 
-    let file = Path::new(&path);
-    let name = file.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let stem = name;
     let distinct = info.programs.iter().filter(|p| p.copy_of.is_none()).count();
     let mut used = Vec::new();
     let programs = info
@@ -268,18 +288,20 @@ async fn open_tap(app: tauri::AppHandle, state: State<'_, AppState>, id: u32, pa
                 ok: p.ok,
                 copy_of: p.copy_of,
                 notes: p.notes.clone(),
+                levels: p.levels.as_ref().map_or(0, |l| l.count),
+                levels_disk: p.levels.as_ref().map_or(false, |l| l.disk.is_ok()),
+                levels_cart: p.levels.as_ref().map_or(false, |l| l.cart.is_ok()),
             };
             out
         })
         .collect();
     state.tapes.lock().unwrap().insert(id, Tape { programs: Arc::new(info.programs), prgs: vec![] });
     Ok(TapeOut {
-        path,
-        name,
         size,
         version: info.version,
         pulses: info.pulses,
         seconds: info.seconds,
+        sides: info.sides,
         segments: info.segments.into_iter().map(|s| SegmentOut { t0: s.t0, t1: s.t1, kind: s.kind }).collect(),
         histogram: info.histogram,
         programs,
@@ -301,31 +323,51 @@ async fn render(state: State<'_, AppState>, id: u32, args: PackArgs) -> Result<V
         text: args.text,
         menu: None,
     };
-    let (menus, german) = (args.menus, args.german);
+    let (menus, german, title, names) = (args.menus, args.german, args.title, args.names);
+    let format = match args.format.as_str() {
+        "disk" => Format::Disk,
+        "cart" => Format::Cart,
+        _ => Format::Prg,
+    };
+    let together = args.together && format != Format::Prg;
     let programs = state.tapes.lock().unwrap().get(&id).map(|t| t.programs.clone()).ok_or("?")?;
     let (prgs, out) = tauri::async_runtime::spawn_blocking(move || {
         let mut prgs = Vec::new();
         let mut out = Vec::new();
+        let options: Vec<Options> = (0..programs.len())
+            .map(|i| {
+                let mut o = o.clone();
+                if let Some(m) = menus.get(i).cloned().flatten() {
+                    o.menu = Some(Menu { title: m.title, german, items: m.items });
+                }
+                o
+            })
+            .collect();
+        let name = |i: usize| names.get(i).map(|s| s.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or("PROGRAM");
+        let mut put = |r: Result<tap2prg_core::Output, String>| match r {
+            Ok(r) => {
+                out.push(RenderOut { size: r.prg.len(), ext: r.ext, packed: r.packed, notes: r.notes });
+                prgs.push((r.prg, r.ext));
+            }
+            Err(e) => {
+                out.push(RenderOut { notes: if e.is_empty() { vec![] } else { vec![format!("error:{}", e)] }, ..Default::default() });
+                prgs.push((Vec::new(), ""));
+            }
+        };
+        let good = |p: &Program| p.status != Status::Failed && p.copy_of.is_none();
         for (i, p) in programs.iter().enumerate() {
-            if p.status == Status::Failed || p.copy_of.is_some() {
-                prgs.push(Vec::new());
-                out.push(RenderOut::default());
-                continue;
-            }
-            let mut o = o.clone();
-            if let Some(m) = menus.get(i).cloned().flatten() {
-                o.menu = Some(Menu { title: m.title, german, items: m.items });
-            }
-            match p.render(&o) {
-                Ok(r) => {
-                    out.push(RenderOut { size: r.prg.len(), packed: r.packed, notes: r.notes });
-                    prgs.push(r.prg);
-                }
-                Err(e) => {
-                    out.push(RenderOut { notes: vec![format!("error:{}", e)], ..Default::default() });
-                    prgs.push(Vec::new());
-                }
-            }
+            put(if !good(p) {
+                Err(String::new())
+            } else if together {
+                p.render(&options[i])
+            } else {
+                p.render_as(name(i), format, &options[i])
+            });
+        }
+        if together {
+            // data without a start cannot be started from a cartridge menu
+            let list: Vec<(&Program, &str, &Options)> = programs.iter().enumerate().filter(|(_, p)| good(p) && (format == Format::Disk || p.status != Status::Raw)).map(|(i, p)| (p, name(i), &options[i])).collect();
+            put(if list.is_empty() { Err(String::new()) } else { collection(&title, &list, format) });
         }
         (prgs, out)
     })
@@ -341,22 +383,23 @@ fn write(path: &Path, data: &[u8]) -> Result<(), String> {
     std::fs::write(path, data).map_err(|e| format!("Speichern fehlgeschlagen / saving failed ({}: {})", path.display(), e))
 }
 
-fn prg(state: &AppState, id: u32, index: usize) -> Result<Vec<u8>, String> {
-    state.tapes.lock().unwrap().get(&id).and_then(|t| t.prgs.get(index)).filter(|p| !p.is_empty()).cloned().ok_or_else(|| "Kein PRG vorhanden / no PRG available".into())
+fn prg(state: &AppState, id: u32, index: usize) -> Result<(Vec<u8>, &'static str), String> {
+    state.tapes.lock().unwrap().get(&id).and_then(|t| t.prgs.get(index)).filter(|p| !p.0.is_empty()).cloned().ok_or_else(|| "Kein PRG vorhanden / no PRG available".into())
 }
 
 #[tauri::command]
 async fn save_prg(app: tauri::AppHandle, state: State<'_, AppState>, id: u32, index: usize, name: String) -> Result<Option<String>, String> {
-    let data = prg(&state, id, index)?;
+    let (data, ext) = prg(&state, id, index)?;
     let n = clean(&name);
     let n = if n.is_empty() { "program".into() } else { n };
-    let Some(p) = app.dialog().file().set_file_name(format!("{}.prg", n)).add_filter("C64 PRG", &["prg"]).blocking_save_file() else {
+    let Some(p) = app.dialog().file().set_file_name(format!("{}.{}", n, ext)).add_filter(format!("C64 {}", ext.to_uppercase()), &[ext]).blocking_save_file() else {
         return Ok(None);
     };
     let mut path: PathBuf = p.into_path().map_err(|e| e.to_string())?;
-    if !path.extension().map_or(false, |e| e.eq_ignore_ascii_case("prg")) {
+    if !path.extension().map_or(false, |e| e.eq_ignore_ascii_case(ext)) {
         let mut s = path.into_os_string();
-        s.push(".prg");
+        s.push(".");
+        s.push(ext);
         path = s.into();
     }
     write(&path, &data)?;
@@ -368,13 +411,13 @@ async fn save_prg(app: tauri::AppHandle, state: State<'_, AppState>, id: u32, in
 async fn save_to(state: State<'_, AppState>, dir: String, id: u32, items: Vec<(usize, String)>) -> Result<usize, String> {
     let dir = PathBuf::from(dir);
     for (index, name) in &items {
-        let data = prg(&state, id, *index)?;
+        let (data, ext) = prg(&state, id, *index)?;
         let n = clean(name);
         let n = if n.is_empty() { "program".into() } else { n };
-        let mut path = dir.join(format!("{}.prg", n));
+        let mut path = dir.join(format!("{}.{}", n, ext));
         let mut i = 2;
         while path.exists() {
-            path = dir.join(format!("{} {}.prg", n, i));
+            path = dir.join(format!("{} {}.{}", n, i, ext));
             i += 1;
         }
         write(&path, &data)?;

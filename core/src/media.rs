@@ -244,6 +244,16 @@ impl Routine {
         // the next level
         out.extend([1, self.number as u8, (self.number >> 8) as u8, self.value(n + 1)]);
         let at = out.len() - 1;
+        if n + 1 == l.calls.len() {
+            // nothing left to load: the next call restarts the C64
+            let (a, d) = match self.medium {
+                // lda #0 / sta $de00 / jmp $fce2 (see `pieces`)
+                Medium::Cart => (self.number + 1, vec![0xa9, 0, 0x8d, 0, 0xde, 0x4c, 0xe2, 0xfc]),
+                Medium::Disk => (self.start, vec![0x78, 0xa9, 0x37, 0x85, 1, 0x4c, 0xe2, 0xfc]),
+            };
+            out.extend([d.len() as u8, a as u8, (a >> 8) as u8]);
+            out.extend(d);
+        }
         // zero page; what the routine itself uses goes to its save area
         for a in 2..0x100usize {
             if m.wrote[a] == 0 {

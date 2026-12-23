@@ -11,7 +11,7 @@
     <img src="logo.png" alt="" class="logo">
     <div class="title">
       <h1>C64-TAP-2-PRG</h1>
-      <span class="version">0.4</span>
+      <span class="version">0.5</span>
     </div>
     <div class="spacer"></div>
     <button id="btn-lang" class="ghost" title="Sprache / Language">EN</button>
@@ -58,6 +58,23 @@
 
     <section id="options" class="options hidden">
       <h2 data-i18n="output">Ausgabe</h2>
+      <div class="opt-row">
+        <label data-i18n="format">Format</label>
+        <div class="choice" id="format">
+          <button data-v="prg" data-i18n="format_prg">PRG</button>
+          <button data-v="disk" data-i18n="format_disk">Diskette (D64)</button>
+          <button data-v="cart" data-i18n="format_cart">Modul (CRT)</button>
+        </div>
+        <span class="hint" id="format-hint"></span>
+      </div>
+      <div class="opt-row hidden" id="together-row">
+        <label data-i18n="together">Mehrere Programme</label>
+        <div class="choice" id="together">
+          <button data-v="no" data-i18n="together_no">einzeln</button>
+          <button data-v="yes" data-i18n="together_yes">zusammen</button>
+        </div>
+        <span class="hint" data-i18n="together_hint"></span>
+      </div>
       <div class="opt-row">
         <label data-i18n="pack">Packen</label>
         <div class="choice" id="pack">

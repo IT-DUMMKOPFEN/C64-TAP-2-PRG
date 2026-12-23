@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 
 // tapes: { id, path, name, r (result), err, names, out, cheats, dirty, doing }
 const state = { lang: "de", tapes: [], cur: 0, round: 0, nextId: 1, working: false, saving: false, status: null,
-  opts: { pack: "no", mode: "strong", effect: "none", text: "", cheats: "no" } };
+  opts: { pack: "no", mode: "strong", effect: "none", text: "", cheats: "no", format: "prg", together: "no" } };
 try { state.lang = localStorage.getItem("tap2prg.lang") || "de"; } catch (e) { /* no storage */ }
 try { Object.assign(state.opts, JSON.parse(localStorage.getItem("tap2prg.opts") || "{}")); } catch (e) { /* no storage */ }
 
@@ -29,6 +29,7 @@ function msg(m) {
 
 function note(n) {
   if (n.startsWith("error:")) return msg(n.slice(6));
+  if (n.startsWith("nolevels:")) return t("n_nolevels", { a: n.slice(9) });
   if (n.startsWith("jam:")) return t("n_jam", { a: n.slice(4) });
   return t("n_" + n);
 }
@@ -88,7 +89,7 @@ async function open(paths) {
   if (!files.length) { status("not_tap", null, "err"); return; }
   state.round++;
   await invoke("clear");
-  state.tapes = files.map((f) => ({ id: state.nextId++, path: f.path, name: f.name, names: [], out: [], cheats: [], dirty: true }));
+  state.tapes = files.map((f) => ({ id: state.nextId++, paths: f.paths, files: f.files, name: f.name, allName: f.name, names: [], out: [], cheats: [], dirty: true }));
   state.cur = 0;
   show();
   work();
@@ -148,7 +149,7 @@ function busy(tape, what, key, vars) {
 async function load(tape) {
   busy(tape, "work", "busy");
   try {
-    const r = await invoke("open_tap", { id: tape.id, path: tape.path });
+    const r = await invoke("open_tap", { id: tape.id, name: tape.name, paths: tape.paths });
     tape.r = r;
     tape.names = r.programs.map((p) => p.file);
   } catch (e) { tape.err = String(e); }
@@ -178,12 +179,17 @@ function textError() {
 /** the packer is used: wanted, or needed because it does not fit otherwise */
 const packs = () => state.opts.pack === "yes" || state.tapes.some((x) => x.out.some((o) => o.packed));
 
-const CHOICES = ["pack", "mode", "effect", "cheats"];
+const CHOICES = ["format", "together", "pack", "mode", "effect", "cheats"];
+
+/** one file for all programs of this tape */
+const together = (tape) => state.opts.format !== "prg" && state.opts.together === "yes" && usable(tape).length > 1;
 
 function showOptions() {
   for (const id of CHOICES) {
     $(id).querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === state.opts[id]));
   }
+  $("format-hint").textContent = t("format_" + state.opts.format + "_hint");
+  $("together-row").classList.toggle("hidden", state.opts.format === "prg" || !state.tapes.some((x) => usable(x).length > 1));
   $("pack-hint").textContent = t("pack_" + state.opts.pack);
   $("cheats-hint").textContent = t("cheats_" + state.opts.cheats);
   $("mode-hint").textContent = t("mode_" + state.opts.mode + "_hint");
@@ -212,6 +218,7 @@ async function render(tape) {
   try {
     tape.out = await invoke("render", { id: tape.id, args: {
       pack: o.pack === "yes", mode: o.mode, effect: o.effect, text: o.text.trimEnd(),
+      format: o.format, together: together(tape), title: tape.allName, names: tape.names,
       german: state.lang === "de", menus: tape.r.programs.map((p, i) => menuOf(tape, i)),
     } });
   } catch (e) { status("raw", e, "err"); }
@@ -289,6 +296,7 @@ function build() {
         info.append(el("div", "k", t(k)), el("div", "", v));
       }
     }
+    if (tape.files.length > 1) info.append(el("div", "k", t("f_sides", { n: tape.files.length })), el("div", "", tape.files.join("\n")));
     if (tape.err) info.append(el("div", "note", msg(tape.err)));
   }
   $("tape").classList.toggle("hidden", !r);
@@ -305,6 +313,7 @@ function build() {
   };
   for (const s of r.segments) if (s.kind !== "pause") put(el("div", "seg " + s.kind), s.t0, s.t1);
   r.programs.forEach((p, i) => put(el("div", "prog" + (p.copy_of !== null ? " copy" : p.size ? "" : " failed"), i + 1), p.t0, p.t1));
+  for (const s of r.sides) put(el("div", "side"), s, s);
   $("tape-end").textContent = clock(r.seconds);
 
   // keep the cursor when the list is built again while typing
@@ -312,6 +321,7 @@ function build() {
   const keep = act && act.dataset && act.dataset.k && $("list").contains(act) ? [act.dataset.k, act.value, act.selectionStart, act.selectionEnd] : null;
   const list = $("list");
   list.replaceChildren();
+  if (together(tape)) list.append(allCard(tape));
   r.programs.forEach((p, i) => list.append(card(tape, p, i)));
   if (keep) {
     const e = list.querySelector(`[data-k="${keep[0]}"]`);
@@ -332,6 +342,34 @@ function textInput(cls, key, value, max, change) {
   return e;
 }
 
+/** the disk or cartridge with everything */
+function allCard(tape) {
+  const i = tape.r.programs.length;
+  const o = tape.out[i];
+  const c = el("div", "card all");
+  c.append(el("div", "no", "★"));
+  const body = el("div", "body");
+  const row = el("div", "row");
+  row.append(textInput("", `all${tape.id}`, tape.allName, 60, (v) => { tape.allName = v; changed(600, tape); }), el("span", "", o && o.ext ? "." + o.ext : ""));
+  row.append(el("span", "badge built", t("all_" + state.opts.format)));
+  body.append(row, el("div", "facts", `${t("t_programs", { n: usable(tape).length })}  ·  ${o && o.size ? num(o.size) + " " + t("bytes") : "…"}`));
+  if (o) o.notes.filter((n) => n.startsWith("error:") || n.startsWith("nolevels")).forEach((n) => body.append(el("div", "note", "⚠ " + note(n))));
+  c.append(body);
+  if (o && o.size) {
+    const b = el("button", "primary save", t("save"));
+    b.addEventListener("click", () => save(tape, i));
+    c.append(b);
+  }
+  return c;
+}
+
+/** [number, name] of everything that can be saved */
+function files(tape) {
+  if (!together(tape)) return usable(tape).map(([, i]) => [i, tape.names[i]]);
+  const i = tape.r.programs.length;
+  return tape.out[i] && tape.out[i].size ? [[i, tape.allName]] : [];
+}
+
 function card(tape, p, i) {
   const c = el("div", "card");
   c.append(el("div", "no", i + 1));
@@ -347,8 +385,9 @@ function card(tape, p, i) {
   if (p.size) {
     row.append(textInput("", `n${tape.id}-${i}`, tape.names[i], 60, (v) => {
       tape.names[i] = v;
-      if (menuOf(tape, i)) changed(600, tape); // the name is the title of the menu
-    }), el("span", "", ".prg"));
+      // the name is the title of the menu and stands in the directory
+      if (menuOf(tape, i) || state.opts.format !== "prg") changed(600, tape);
+    }), el("span", "", together(tape) ? "" : "." + ((o && o.ext) || "prg")));
   } else {
     row.append(el("b", "", p.name || "?"));
   }
@@ -364,13 +403,21 @@ function card(tape, p, i) {
     const start = p.entry !== null ? hex4(p.entry) : p.status === "raw" ? "?" : t("run");
     body.append(el("div", "facts", `${o && o.size ? num(o.size) + " " + t("bytes") : "…"}  ·  ${t("memory")} ${mem}  ·  ${t("start")} ${start}`));
   }
+  if (p.levels) {
+    const f = state.opts.format;
+    const where = [p.levels_disk && "D64", p.levels_cart && "CRT"].filter(Boolean).join(t("or"));
+    const inside = f === "disk" ? p.levels_disk : f === "cart" && p.levels_cart;
+    if (inside) body.append(el("div", "note good", "✓ " + t("lv_in", { n: p.levels })));
+    else if (where) body.append(el("div", "note", "⚠ " + t("lv_choose", { n: p.levels, f: where })));
+    else body.append(el("div", "note", "⚠ " + t("n_multiload")));
+  }
   p.notes.forEach((n) => body.append(el("div", "note", "⚠ " + note(n))));
   if (o) {
     const soft = ["mustpack", "packstart", "usestrong", "usefast", "notext"];
-    o.notes.forEach((n) => body.append(soft.includes(n) ? el("div", "note info", "ⓘ " + note(n)) : el("div", "note", "⚠ " + note(n))));
+    o.notes.filter((n) => !n.startsWith("nolevels")).forEach((n) => body.append(soft.includes(n) ? el("div", "note info", "ⓘ " + note(n)) : el("div", "note", "⚠ " + note(n))));
   }
   if (p.size && state.opts.cheats === "yes") body.append(cheatBox(tape, p, i));
-  if (p.size) {
+  if (p.size && !together(tape) && (!o || o.size)) {
     const b = el("button", "primary save", t("save"));
     b.addEventListener("click", () => save(tape, i));
     c.append(b);
@@ -446,7 +493,7 @@ function cheatBox(tape, p, i) {
 // ------------------------------------------------------------------ save
 async function save(tape, i) {
   try {
-    const p = await invoke("save_prg", { id: tape.id, index: i, name: tape.names[i] });
+    const p = await invoke("save_prg", { id: tape.id, index: i, name: i < tape.names.length ? tape.names[i] : tape.allName });
     if (p) status("saved", { p }, "ok");
   } catch (e) { status("raw", e, "err"); }
 }
@@ -460,7 +507,7 @@ async function saveAll() {
   let n = 0;
   try {
     for (const x of state.tapes) {
-      const items = usable(x).map(([, i]) => [i, x.names[i]]);
+      const items = files(x);
       if (items.length) n += await invoke("save_to", { dir, id: x.id, items });
     }
     status("saved_all", { n, p: dir }, "ok");

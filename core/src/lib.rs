@@ -14,6 +14,7 @@ pub mod cheat;
 pub mod basic;
 pub mod cpu;
 pub mod freeze;
+pub mod group;
 pub mod image;
 pub mod levels;
 pub mod machine;

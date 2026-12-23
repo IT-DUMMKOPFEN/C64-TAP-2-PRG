@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "c64-tap-2-prg"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2795,7 +2795,7 @@ dependencies = [
 
 [[package]]
 name = "tap2prg-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "c64pack-core",
 ]

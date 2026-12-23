@@ -543,3 +543,122 @@ fn basic_loaders_with_several_parts() {
         assert_eq!(ram[0x9000..0x9800], code[..]);
     }
 }
+
+/// Files of a D64 by following the directory and the block chains.
+fn read_d64(d: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    assert_eq!(d.len(), 174_848);
+    let pos = |t: usize, s: usize| ((1..t).map(|t| match t { 1..=17 => 21, 18..=24 => 19, 25..=30 => 18, _ => 17 }).sum::<usize>() + s) * 256;
+    let chain = |mut t: usize, mut s: usize| {
+        let mut v = Vec::new();
+        while t != 0 {
+            let b = &d[pos(t, s)..pos(t, s) + 256];
+            (t, s) = (b[0] as usize, b[1] as usize);
+            v.extend(if t != 0 { &b[2..] } else { &b[2..=s] });
+        }
+        v
+    };
+    let mut files = Vec::new();
+    let mut at = (18, 1);
+    while at.0 != 0 {
+        let b = &d[pos(at.0, at.1)..pos(at.0, at.1) + 256];
+        for e in b.chunks(32).filter(|e| e[2] == 0x82) {
+            files.push((e[5..21].iter().copied().filter(|c| *c != 0xa0).collect(), chain(e[3] as usize, e[4] as usize)));
+        }
+        at = (b[0] as usize, b[1] as usize);
+    }
+    files
+}
+
+/// A game with a turbo loader that gets three more levels, the last one from
+/// the second side of the tape: everything on disk and cartridge.
+#[test]
+fn levels_go_to_disk_and_cartridge() {
+    use tap2prg_core::{analyze_tapes, collection, Format, Options};
+    let mut block = vec![0xeau8; 0x0304 - 0x02a7];
+    let n = block.len();
+    block[n - 2..].copy_from_slice(&[0xa7, 0x02]);
+    let boot = asm::assemble(
+        "* = $02a7\n        lda #$00\n        sta $9d\n        lda #$01\n        tax\n        ldy #$01\n        jsr $ffba\n        lda #$00\n        jsr $ffbd\n        lda #$00\n        jsr $ffd5\n        jmp $c000\n",
+        &|_| None,
+    )
+    .unwrap()
+    .single()
+    .unwrap()
+    .1;
+    block[..boot.len()].copy_from_slice(&boot);
+    // Fire has to be held for a second, so that nobody gets there by chance.
+    // $c000 loads the game, $c003 the next level to $6000
+    let start = "* = $c000\n        jmp first\n        jmp more\nsetup\n        sei\n        lda #$05\n        sta $01\n        lda #$07\n        sta $dd04\n        lda #$02\n        sta $dd05\n        lda #$00\n        sta $fb\n        rts\nfirst\n        jsr setup\n        lda #$40\n        sta $fc\n        lda #$10\n        jsr part\n        lda #$37\n        sta $01\n        jmp $4000\nmore\n        jsr setup\n        lda #$60\n        sta $fc\n        lda #$20\n        jsr part\n        lda #$37\n        sta $01\n        rts\n        !fill 400, 234\n";
+    let code = asm::assemble(&format!("{}{}", start, &LOADER[LOADER.find("part\n        sta $fd").unwrap()..]), &|_| None).unwrap().single().unwrap().1;
+    let game = asm::assemble("* = $4000\n        lda #0\n        sta $5000\nwait\n        ldx #0\n        ldy #0\nhold\n        lda $dc00\n        and #$10\n        bne wait\n        inx\n        bne hold\n        iny\n        bne hold\n        jsr $c003\n        inc $5000\n        lda $6000\n        sta $d020\nrel\n        lda $dc00\n        and #$10\n        beq rel\n        jmp wait\n", &|_| None).unwrap().single().unwrap().1;
+    let mut a = noise(0x1000, 5);
+    a[..game.len()].copy_from_slice(&game);
+    let levels: Vec<Vec<u8>> = (0..3).map(|i| noise(0x2000, 100 + i)).collect();
+    let mut w = Writer::default();
+    w.file(3, 0x02a7, "LEVELTEST", &block, None);
+    w.file(3, 0xc000, "", &code, None);
+    let mut side2 = Writer::default();
+    side2.pause(500_000);
+    for (i, d) in [&a, &levels[0], &levels[1], &levels[2]].into_iter().enumerate() {
+        let w = if i < 3 { &mut w } else { &mut side2 };
+        w.turbo(&[2; 300]);
+        w.turbo(&[0xaa]);
+        w.turbo(d);
+        w.turbo(&[2; 4]);
+        w.pause(900_000);
+    }
+    let r = analyze_tapes(&[&w.tap(), &side2.tap()], &mut |_| {}).unwrap();
+    assert_eq!((r.programs.len(), r.sides.len()), (1, 1));
+    let p = &r.programs[0];
+    let l = p.levels.as_ref().expect("levels found");
+    assert_eq!(l.count, 3);
+    assert!(l.disk.is_ok() && l.cart.is_ok(), "{:?} {:?}", l.disk.as_ref().err(), l.cart.as_ref().err());
+
+    // cartridge: header and banks
+    let x = p.render_as("LEVEL TEST", Format::Cart, &Options::default()).unwrap();
+    assert_eq!((x.ext, &x.prg[..16], (x.prg.len() - 64) % 0x2010), ("crt", &b"C64 CARTRIDGE   "[..], 0));
+
+    // play the version on disk
+    let o = Options::default();
+    let x = collection("LEVEL TEST", &[(p, "LEVEL TEST", &o)], Format::Disk).unwrap();
+    assert_eq!(x.ext, "d64");
+    let files = read_d64(&x.prg);
+    assert_eq!(files.len(), 4);
+    assert_eq!(files[0].0, b"LEVEL TEST");
+    let t = Tap { version: 1, pulses: vec![1000], time: vec![0, 1000], truncated: false, sides: vec![] };
+    let mut m = Machine::new(&t, &[], 0);
+    m.ram[0x0801..0x0801 + files[0].1.len() - 2].copy_from_slice(&files[0].1[2..]);
+    m.r.pc = 0x080d;
+    m.disk = Some(std::sync::Arc::new(files[1..].iter().map(|f| (f.0[0], f.1.clone())).collect()));
+    while m.r.pc != 0x4000 && m.halt.is_none() && m.cyc < 80_000_000 {
+        m.step();
+    }
+    assert_eq!(m.r.pc, 0x4000);
+    for (i, l) in levels.iter().enumerate() {
+        for press in [true, false] {
+            m.press = press;
+            let end = m.cyc + 20_000_000;
+            while m.cyc < end && m.halt.is_none() {
+                m.step();
+            }
+        }
+        assert_eq!(m.ram[0x5000], i as u8 + 1);
+        assert!(m.ram[0x6000..0x8000] == l[..], "level {}", i + 1);
+        assert_eq!(m.vic[0x20] & 15, l[0] & 15);
+    }
+}
+
+#[test]
+fn sides_are_recognized_by_name() {
+    use std::path::PathBuf;
+    let g = |v: &[&str]| -> Vec<(String, usize)> { tap2prg_core::group::group(&v.iter().map(PathBuf::from).collect::<Vec<_>>()).into_iter().map(|g| (g.name, g.files.len())).collect() };
+    let one = |n: &str, k: usize| (n.to_string(), k);
+    assert_eq!(g(&["/a/Alien_Storm_Side_1.tap", "/a/Alien_Storm_Side_2.tap", "/a/Turrican.tap"]), [one("Alien Storm", 2), one("Turrican", 1)]);
+    assert_eq!(g(&["Don_Quijote_Side_1_-_Part_1.tap", "Don_Quijote_Side_2_-_Part_2.tap"]), [one("Don Quijote", 2)]);
+    assert_eq!(g(&["Spiel (Seite A).tap", "Spiel (Seite B).tap"]), [one("Spiel", 2)]);
+    assert_eq!(g(&["Game (Tape 2 of 2).tap", "Game (Tape 1 of 2).tap"]).len(), 2 - 1);
+    // not enough or not clear
+    assert_eq!(g(&["/a/X Side 1.tap", "/b/X Side 2.tap"]).len(), 2);
+    assert_eq!(g(&["Friday_the_13th_Part_2.tap", "Friday_the_13th.tap"]).len(), 2);
+    assert_eq!(g(&["Side 1.tap", "Side 2.tap"]).len(), 2);
+}

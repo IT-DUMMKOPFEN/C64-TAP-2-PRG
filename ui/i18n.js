@@ -14,12 +14,12 @@ const I18N = {
     done: "{n} Programm(e) gefunden.", none: "Keine Programme gefunden.",
     none_hint: "Auf diesem Tape ist keine normale C64-Aufnahme, mit der der Ladevorgang beginnt.",
     failed_all: "Es konnte kein Programm umgewandelt werden.",
-    saved: "Gespeichert: {p}", saved_all: "{n} PRG-Datei(en) gespeichert in {p}",
+    saved: "Gespeichert: {p}", saved_all: "{n} Datei(en) gespeichert in {p}",
     not_tap: "Hier sind keine .tap-Dateien.",
     n_checksum: "Lesefehler auf dem Tape: Die Prüfsumme stimmt nicht. Das Programm kann fehlerhaft sein.",
     n_nodata: "Nach dem Vorspann fehlen die Daten.",
     n_nostart: "Es wurde keine Startadresse gefunden. Bitte mit SYS starten.",
-    n_multiload: "Auf dem Tape liegen danach noch weitere Daten (Level). Im PRG ist nur, was beim Start geladen wird. Zum Nachladen braucht das Spiel weiter das Tape.",
+    n_multiload: "Auf dem Tape liegen danach noch weitere Daten (Level). Im PRG ist nur, was beim Start geladen wird. Die Lade-Routine des Spiels wurde nicht erkannt, deshalb fehlen die Level auch auf Diskette und Modul.",
     n_datafile: "Das Programm lädt beim Start eine Datendatei vom Tape. Das kann das PRG nicht, es wird so nicht laufen.",
     n_notext: "Der Text wird bei diesem Programm nicht gezeigt: Der Entpacker braucht diesen Speicher.",
     n_guess: "Der Startpunkt ist geschätzt. Bitte im Emulator prüfen.",
@@ -35,6 +35,13 @@ const I18N = {
     c_sure: "geprüft: Zähler {a}, Start {s}", c_maybe: "unsicher, bitte testen: Zähler {a}, Start {s}", c_hit: "Sprite-Abfrage aus: evtl. trifft man selbst auch nichts mehr",
     c_own: "eigener POKE", c_add: "Hinzufügen", c_poke_hint: "z. B. POKE 3488,165 oder $0DA0,$A5", c_poke_bad: "So eingeben: POKE 3488,165 oder $0DA0,$A5 (mehrere mit :)",
     c_none: "Keine Cheats gefunden. Bekannte POKEs kannst du selbst eintragen.", c_wait: "Cheat-Suche folgt …", c_max: "Höchstens 9 Cheats passen in das Menü.", c_raw: "Für Rohdaten ohne Startadresse gibt es kein Cheat-Menü.",
+    format: "Format", format_prg: "PRG", format_disk: "Diskette (D64)", format_cart: "Modul (CRT)",
+    format_prg_hint: "ein Programm pro Datei, ohne nachgeladene Level", format_disk_hint: "Level werden von Laufwerk 8 nachgeladen; große Spiele als D81", format_cart_hint: "Level kommen ohne Wartezeit aus dem Modul (Magic Desk)",
+    together: "Mehrere Programme", together_no: "einzeln", together_yes: "zusammen", together_hint: "alle Programme eines Tapes auf eine Diskette oder in ein Modul mit Menü",
+    all_disk: "Diskette mit allen Programmen", all_cart: "Modul mit Menü", f_sides: "{n} Seiten", or: " oder ",
+    lv_in: "{n} nachgeladene Level sind enthalten.", lv_choose: "Das Spiel lädt später {n} Level nach. Mit {f} als Format sind sie dabei, sonst fehlen sie.",
+    n_nolevels: "Bei einem Spiel passt die Lade-Routine hier nicht, seine Level fehlen. Bitte {a} versuchen.",
+    n_levelsmore: "Auf dem Tape liegen noch weitere Daten, die nicht erkannt wurden. Vielleicht fehlen Level.",
     output: "Ausgabe", pack: "Packen", yes: "Ja", no: "Nein",
     pack_no: "Dateien bleiben ungepackt, wenn das möglich ist", pack_yes: "PRG wird kleiner und entpackt sich nach RUN selbst",
     mode: "Packmodus", mode_strong: "Stark", mode_fast: "Schnell", mode_strong_hint: "kleinste Datei", mode_fast_hint: "etwas größer, entpackt schneller",
@@ -58,6 +65,12 @@ const I18N = {
       <p><b>startfertiges PRG</b> – Das Programm hatte einen Turbo-Loader oder mehrere Teile. Der Original-Loader wurde ausgeführt, danach wurde der Speicher als ein einziges PRG gesichert. Es startet mit <code>RUN</code>.</p>
       <p><b>Rohdaten</b> – Ein Datenblock ohne Start. Die Ladeadresse stimmt, den Start (<code>SYS</code>) muss man kennen.</p>
       <p><b>nicht umgewandelt</b> – Der Loader kam nicht bis zum Ende.</p>
+      <h3>Format</h3>
+      <p><b>PRG</b> – Ein einzelnes Programm. Level, die ein Spiel später nachlädt, passen da nicht hinein.</p>
+      <p><b>Diskette</b> – Programm und Level als D64. Laden mit <code>LOAD"*",8,1</code> und <code>RUN</code>. Das Spiel holt seine Level von Laufwerk 8. Passt alles nicht auf eine D64, entsteht eine D81 (Laufwerk 1581).</p>
+      <p><b>Modul</b> – Programm und Level als CRT (Magic Desk). Startet beim Einschalten, die Level sind sofort da.</p>
+      <p>Die Level gibt es in der Reihenfolge des Tapes. Nach „Game Over“ will ein Spiel manchmal zurückspulen: dann bitte neu starten.</p>
+      <p>Mehrere Seiten oder Tapes eines Spiels werden am Dateinamen erkannt (<code>Side 1/2</code>, <code>Seite A/B</code>, <code>Tape 1/2</code>, <code>Part 1/2</code>) und zusammengelegt. Dazu alle Seiten auf einmal in das Fenster ziehen.</p>
       <h3>Packen</h3>
       <p><b>Nein</b> – Das PRG bleibt ungepackt. Belegt ein Programm fast den ganzen Speicher, passt es nur gepackt in ein PRG. Dann wird es trotzdem gepackt und die App zeigt das an.</p>
       <p><b>Ja</b> – Das PRG wird kleiner. Beim Entpacken können der Rahmen, ein eigener Text (max. 20 Zeichen) oder beides blinken. Den Text kann man auch ohne Effekt anzeigen.</p>
@@ -66,14 +79,14 @@ const I18N = {
       <p>Angehakte Cheats kommen in ein Menü, das vor dem Spiel erscheint: Cursortasten oder Joystick in Port 2 wählen, RETURN oder Feuer schaltet um, F1 startet. Die Namen kannst du ändern und eigene POKEs eintragen.</p>
       <p>Nicht jedes Spiel lässt sich automatisch spielen. Als unsicher markierte Funde bitte ausprobieren.</p>
       <h3>Grenzen</h3>
-      <p>Spiele, die später im Spiel weitere Level vom Tape nachladen, werden nur bis zum Spielstart umgewandelt.</p>
+      <p>Spiele, die später im Spiel weitere Level vom Tape nachladen, werden als PRG nur bis zum Spielstart umgewandelt. Für Diskette und Modul sucht die App die Lade-Routine des Spiels. Das klappt nicht bei jedem Spiel, die App zeigt es an.</p>
       <p>Manche Kopierschutz-Loader können scheitern. Das fertige PRG am besten kurz im Emulator testen.</p>`,
     info_html: `
       <div class="about">
         <img src="logo.png" class="about-logo" alt="">
         <h2>C64-TAP-2-PRG</h2>
-        <div class="v">Version 0.4</div>
-        <p>Macht aus C64-Tapes (TAP) startfertige PRG-Dateien.</p>
+        <div class="v">Version 0.5</div>
+        <p>Macht aus C64-Tapes (TAP) startfertige PRG-, D64- und CRT-Dateien.</p>
         <p>Done by IT-DUMMKOPFEN · MIT License</p>
         <p><code>github.com/IT-DUMMKOPFEN/C64-TAP-2-PRG</code></p>
         <p class="empty">Enthält keine Commodore-ROMs.</p>
@@ -92,12 +105,12 @@ const I18N = {
     done: "{n} program(s) found.", none: "No programs found.",
     none_hint: "This tape has no normal C64 recording that starts the loading process.",
     failed_all: "No program could be converted.",
-    saved: "Saved: {p}", saved_all: "{n} PRG file(s) saved in {p}",
+    saved: "Saved: {p}", saved_all: "{n} file(s) saved in {p}",
     not_tap: "There are no .tap files here.",
     n_checksum: "Read error on the tape: the checksum is wrong. The program may be damaged.",
     n_nodata: "The data after the header is missing.",
     n_nostart: "No start address was found. Please start it with SYS.",
-    n_multiload: "There is more data (levels) behind it on the tape. The PRG only contains what is loaded at the start. For more levels the game still needs the tape.",
+    n_multiload: "There is more data (levels) on the tape. The loading routine of the game was not recognized, so the levels are missing, on disk and cartridge, too.",
     n_datafile: "The program loads a data file from tape when it starts. The PRG cannot do that, so it will not run.",
     n_notext: "The text is not shown for this program: the unpacker needs that memory.",
     n_guess: "The start point is a guess. Please check it in an emulator.",
@@ -113,6 +126,13 @@ const I18N = {
     c_sure: "checked: counter {a}, start {s}", c_maybe: "not sure, please test: counter {a}, start {s}", c_hit: "sprite check off: you may not hit anything either",
     c_own: "own POKE", c_add: "Add", c_poke_hint: "e.g. POKE 3488,165 or $0DA0,$A5", c_poke_bad: "Type it like this: POKE 3488,165 or $0DA0,$A5 (several with :)",
     c_none: "No cheats found. You can enter known POKEs yourself.", c_wait: "Cheat search follows …", c_max: "Only 9 cheats fit into the menu.", c_raw: "There is no cheat menu for raw data without a start address.",
+    format: "Format", format_prg: "PRG", format_disk: "Disk (D64)", format_cart: "Cartridge (CRT)",
+    format_prg_hint: "one program per file, without levels loaded later", format_disk_hint: "levels are loaded from drive 8; big games as D81", format_cart_hint: "levels come from the cartridge without waiting (Magic Desk)",
+    together: "Several programs", together_no: "separate", together_yes: "together", together_hint: "all programs of a tape on one disk or in one cartridge with a menu",
+    all_disk: "disk with all programs", all_cart: "cartridge with menu", f_sides: "{n} sides", or: " or ",
+    lv_in: "{n} levels that are loaded later are included.", lv_choose: "The game loads {n} levels later. They are included with {f} as format, otherwise they are missing.",
+    n_nolevels: "The loading routine does not fit here for one game, its levels are missing. Please try {a}.",
+    n_levelsmore: "There is more data on the tape that was not recognized. Levels may be missing.",
     output: "Output", pack: "Pack", yes: "Yes", no: "No",
     pack_no: "files stay unpacked if possible", pack_yes: "smaller PRG that unpacks itself after RUN",
     mode: "Packing mode", mode_strong: "Strong", mode_fast: "Fast", mode_strong_hint: "smallest file", mode_fast_hint: "a bit larger, unpacks faster",
@@ -136,6 +156,12 @@ const I18N = {
       <p><b>ready-to-run PRG</b> – The program used a turbo loader or several parts. The original loader was executed, then the memory was saved as one single PRG. It starts with <code>RUN</code>.</p>
       <p><b>raw data</b> – A data block without a start. The load address is right, but you need to know the start (<code>SYS</code>).</p>
       <p><b>not converted</b> – The loader did not reach its end.</p>
+      <h3>Format</h3>
+      <p><b>PRG</b> – One single program. Levels that a game loads later do not fit in there.</p>
+      <p><b>Disk</b> – Program and levels as D64. Load with <code>LOAD"*",8,1</code> and <code>RUN</code>. The game gets its levels from drive 8. If a D64 is too small, a D81 (1581 drive) is made.</p>
+      <p><b>Cartridge</b> – Program and levels as CRT (Magic Desk). Starts when the C64 is switched on, levels are there at once.</p>
+      <p>Levels come in the order of the tape. After "game over" some games want the tape rewound: please restart then.</p>
+      <p>Several sides or tapes of one game are recognized by the file name (<code>Side 1/2</code>, <code>Side A/B</code>, <code>Tape 1/2</code>, <code>Part 1/2</code>) and joined. Drop all sides into the window at once.</p>
       <h3>Packing</h3>
       <p><b>No</b> – The PRG stays unpacked. A program that uses nearly the whole memory only fits into one PRG when it is packed. Then it is packed anyway and the app tells you.</p>
       <p><b>Yes</b> – The PRG gets smaller. While unpacking, the border, your own text (max. 20 characters) or both can flash. The text can also be shown without an effect.</p>
@@ -144,14 +170,14 @@ const I18N = {
       <p>Ticked cheats appear in a menu before the game: move with the cursor keys or a joystick in port 2, change with RETURN or fire, start with F1. You can rename them and add your own POKEs.</p>
       <p>Not every game can be played automatically. Please try finds that are marked as not sure.</p>
       <h3>Limits</h3>
-      <p>Games that load more levels from tape later are only converted up to the start of the game.</p>
+      <p>Games that load more levels from tape later are only converted up to the start of the game as a PRG. For disk and cartridge the app looks for the loading routine of the game. This does not work with every game, the app tells you.</p>
       <p>Some copy protection loaders may fail. It is best to test the finished PRG in an emulator.</p>`,
     info_html: `
       <div class="about">
         <img src="logo.png" class="about-logo" alt="">
         <h2>C64-TAP-2-PRG</h2>
-        <div class="v">Version 0.4</div>
-        <p>Turns C64 tapes (TAP) into ready-to-run PRG files.</p>
+        <div class="v">Version 0.5</div>
+        <p>Turns C64 tapes (TAP) into ready-to-run PRG, D64 and CRT files.</p>
         <p>Done by IT-DUMMKOPFEN · MIT License</p>
         <p><code>github.com/IT-DUMMKOPFEN/C64-TAP-2-PRG</code></p>
         <p class="empty">Contains no Commodore ROMs.</p>
